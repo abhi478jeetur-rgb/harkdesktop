@@ -38,6 +38,8 @@ Commands:
                                    teesra raasta: app dhacha na de to PC par hi
                                    screen nichod kar text-naksha (@o/@w ref),
                                    tasveer nahi. screen khaali ho to apne aap aata hai
+  board <pc> [--note "..."]        saare agent ki haalat (kaun, kis window, kya) +
+                                   saajha note; takraav se pehle dekho
   windows <pc>                     khuli windowon ki suchi
   focus <pc> <title...> | focus <pc> --process <naam>
   status <pc>                      PC ki haalat (window, shell toggle, aadi)
@@ -148,7 +150,7 @@ def request(method, path, body=None, timeout_s=45, retries=0):
 def _request_once(method, path, body=None, timeout_s=45):
     relay, token = config()
     data = None
-    headers = {"Authorization": f"Bearer {token}", "User-Agent": "HarkDesktopHelper/0.4.0"}
+    headers = {"Authorization": f"Bearer {token}", "User-Agent": "HarkDesktopHelper/0.5.0"}
     if body is not None:
         data = json.dumps(body).encode("utf-8")
         headers["Content-Type"] = "application/json"
@@ -211,13 +213,55 @@ def print_json(value):
 READ_ONLY_CMDS = {"screen", "windows", "status", "screenshot", "list_files"}
 
 
-READ_ONLY_CMDS |= {"screenshot_chunk", "outcome", "wait_for", "plan", "file_info"}
+READ_ONLY_CMDS |= {"screenshot_chunk", "outcome", "wait_for", "plan", "file_info", "map", "piece", "board"}
 AGENT = os.environ.get("HARKDESKTOP_AGENT", "Hark")
 
 
+def fetch_big(device, env):
+    """PC par rakha bada jawab chhote tukdon me kheencho. Har tukda alag
+    request (padhna, dobara surakshit). Toote to wahi tukda chhota karke
+    dobara; chale to agla thoda bada. Aakhir me sha256 + gunzip."""
+    total = int(env["bytes"])
+    buf = bytearray()
+    size, fails = 6144, 0
+    while len(buf) < total:
+        body = {"device": device, "cmd": "piece",
+                "args": {"id": env["_big"], "offset": len(buf), "len": size}}
+        try:
+            status, data = _request_once("POST", "/command", body, 30)
+        except TransportError:
+            fails += 1
+            if fails > 12:
+                fail(f"bada jawab {len(buf)}/{total} byte par atka — 12 tukde-koshish fail")
+            size = max(512, size // 2)
+            time.sleep(0.3)
+            continue
+        ensure_ok(status, data)
+        part = base64.b64decode(data["result"]["b64"], validate=True)
+        if int(data["result"]["offset"]) != len(buf) or not part:
+            fail("tukde ka offset mel nahi khaya")
+        buf += part
+        size = min(16384, int(size * 1.5))
+    if hashlib.sha256(bytes(buf)).hexdigest() != env["sha256"]:
+        fail("bada jawab jodne par sha256 nahi mila — command dobara padho")
+    import gzip
+    return json.loads(gzip.decompress(bytes(buf)).decode("utf-8"))
+
+
+def _unwrap(device, res):
+    if isinstance(res, dict) and res.get("_big") and "sha256" in res:
+        return fetch_big(device, res)
+    return res
+
+
 def send_command(device, cmd, args, timeout_ms=None):
+    return _unwrap(device, _send_command(device, cmd, args, timeout_ms))
+
+
+def _send_command(device, cmd, args, timeout_ms=None):
     args = dict(args or {})
     args.setdefault("_agent", AGENT)
+    args.setdefault("_pieces", True)
     write = cmd not in READ_ONLY_CMDS and cmd not in ("status", "ask")
     rid = None
     if write:
@@ -715,6 +759,17 @@ def cmd_map(args):
     print_json(send_command(args[0], "map", target, timeout_ms=30000))
 
 
+def cmd_board(args):
+    need(args, 1, "board <pc> [--note \"...\"]")
+    a = {}
+    if "--note" in args:
+        i = args.index("--note")
+        if i + 1 >= len(args):
+            fail("--note ke baad text chahiye", 2)
+        a["note"] = args[i + 1]
+    print_json(send_command(args[0], "board", a))
+
+
 def cmd_ask(args):
     need(args, 2, 'ask <pc> "<sawaal>"')
     print_json(send_command(args[0], "ask", {"question": " ".join(args[1:])}, timeout_ms=60000))
@@ -894,6 +949,7 @@ COMMANDS = {
     "plan": cmd_plan,
     "ask": cmd_ask,
     "map": cmd_map,
+    "board": cmd_board,
     "outcome": cmd_outcome,
     "put": cmd_put,
     "get": cmd_get,

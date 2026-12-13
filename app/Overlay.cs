@@ -139,6 +139,7 @@ public sealed class GlowForm : LayeredForm
 {
     private Bitmap? _bitmap;
     private Rectangle _bounds;
+    private Color _tint;
     private readonly System.Windows.Forms.Timer _pulse = new() { Interval = 110 };
     private double _phase;
 
@@ -157,9 +158,10 @@ public sealed class GlowForm : LayeredForm
     public void ShowGlow()
     {
         var bounds = SystemInformation.VirtualScreen;
-        if (_bitmap == null || bounds != _bounds)
+        if (_bitmap == null || bounds != _bounds || _tint != Theme.GlowColor)
         {
             _bounds = bounds;
+            _tint = Theme.GlowColor;
             _bitmap?.Dispose();
             _bitmap = DrawGlow(bounds.Width, bounds.Height);
             Premultiply(_bitmap); // ek hi baar; pulse me dobara nahi
@@ -184,17 +186,18 @@ public sealed class GlowForm : LayeredForm
         using var g = Graphics.FromImage(bmp);
         g.Clear(Color.Transparent);
         // Kinare se andar ghulti hui patti: bahar tez, andar halki.
-        const int depth = 16;
+        var tint = Theme.GlowColor;
+        const int depth = 34; // gehri, narm patti — blur jaisa ghulaav
         for (var i = depth - 1; i >= 0; i--)
         {
             var t = 1.0 - (double)i / depth;
-            var alpha = (int)(Math.Pow(t, 1.7) * 190);
-            var color = Color.FromArgb(alpha, Theme.Accent);
+            var alpha = (int)(Math.Pow(t, 2.4) * 170);
+            var color = Color.FromArgb(alpha, tint);
             using var pen = new Pen(color, 1);
             g.DrawRectangle(pen, i, i, width - 1 - i * 2, height - 1 - i * 2);
         }
         // Sabse bahari rekha sabse saaf — yahi asal kinara hai.
-        using var edge = new Pen(Color.FromArgb(235, Theme.AccentBright), 2);
+        using var edge = new Pen(Color.FromArgb(220, ControlPaint.Light(tint, 0.4f)), 2);
         g.DrawRectangle(edge, 1, 1, width - 3, height - 3);
         return bmp;
     }
@@ -400,7 +403,7 @@ public sealed class FloatingButton : LayeredForm
                 using var gradient = new PathGradientBrush(path)
                 {
                     CenterColor = Theme.Surface2,
-                    SurroundColors = new[] { Theme.Bg },
+                    SurroundColors = new[] { Theme.Surface },
                 };
                 g.FillPath(gradient, path);
             }
@@ -419,8 +422,12 @@ public sealed class FloatingButton : LayeredForm
             }
             else
             {
-                using var font = new Font("Segoe UI", 19, FontStyle.Bold);
-                var color = _state == "offline" ? Theme.Muted : Theme.Text;
+                // Andar Lemon ka gol tikka, us par gehra H — door se pehchan.
+                var inner = RectangleF.Inflate(body, -7, -7);
+                using (var disc = new SolidBrush(_state == "offline" ? Theme.Surface2 : Theme.Accent))
+                    g.FillEllipse(disc, inner);
+                using var font = new Font("Segoe UI", 17, FontStyle.Bold);
+                var color = _state == "offline" ? Theme.Muted : Theme.Ink;
                 TextRenderer.DrawText(g, "H", font,
                     new Rectangle(0, 0, Box, Box), color,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
@@ -524,13 +531,22 @@ public sealed class WindowGlow : LayeredForm
         var top = GlowMargin + PillH / 2;
         var frame = new Rectangle(GlowMargin, top, ww, wh);
 
-        // Narm bahari roshni: kuch gol-kone rekhayen, bahar halki.
-        for (var i = GlowMargin; i >= 1; i -= 2)
+        var tint = Theme.GlowColor;
+        // Narm bahari roshni (blur jaisa): bahar dheere-dheere ghulti.
+        for (var i = GlowMargin; i >= 1; i -= 1)
         {
             var t = 1f - (float)i / GlowMargin;
-            var a = (int)(Math.Pow(t, 2.2) * 110);
-            using var pen = new Pen(Color.FromArgb(a, Theme.Accent), 2);
+            var a = (int)(Math.Pow(t, 2.6) * 120);
+            using var pen = new Pen(Color.FromArgb(a, tint), 2);
             using var p = Theme.Rounded(Rectangle.Inflate(frame, i, i), 10 + i);
+            g.DrawPath(pen, p);
+        }
+        // Andar ki halki dhundh: kinare se 14px andar tak, kaam dhakta nahi.
+        for (var i = 1; i <= 14; i++)
+        {
+            var a = (int)(Math.Pow(1f - i / 14f, 2.2) * 46);
+            using var pen = new Pen(Color.FromArgb(a, tint), 1);
+            using var p = Theme.Rounded(Rectangle.Inflate(frame, -i, -i), Math.Max(2, 9 - i / 2));
             g.DrawPath(pen, p);
         }
 
@@ -539,22 +555,22 @@ public sealed class WindowGlow : LayeredForm
         var cx = frame.Left + frame.Width / 2f;
         var cy = frame.Top + frame.Height / 2f;
         var angle = _phase * 360f;
-        using (var basePen = new Pen(Color.FromArgb(170, Theme.Accent), 2.4f))
+        using (var basePen = new Pen(Color.FromArgb(170, tint), 2.4f))
             g.DrawPath(basePen, edgePath);
         var span = Math.Max(frame.Width, frame.Height);
         using (var sweep = new LinearGradientBrush(
             new RectangleF(cx - span, cy - span, span * 2, span * 2),
-            Color.FromArgb(0, Theme.AccentBright), Color.FromArgb(255, 200, 225, 255), angle))
+            Color.FromArgb(0, tint), Color.FromArgb(255, ControlPaint.LightLight(tint)), angle))
         {
             var blend = new ColorBlend
             {
                 Colors = new[]
                 {
-                    Color.FromArgb(0, Theme.AccentBright),
-                    Color.FromArgb(0, Theme.AccentBright),
-                    Color.FromArgb(255, 190, 220, 255),
-                    Color.FromArgb(0, Theme.AccentBright),
-                    Color.FromArgb(0, Theme.AccentBright),
+                    Color.FromArgb(0, tint),
+                    Color.FromArgb(0, tint),
+                    Color.FromArgb(255, ControlPaint.LightLight(tint)),
+                    Color.FromArgb(0, tint),
+                    Color.FromArgb(0, tint),
                 },
                 Positions = new[] { 0f, 0.42f, 0.5f, 0.58f, 1f },
             };
@@ -572,11 +588,11 @@ public sealed class WindowGlow : LayeredForm
         {
             using var fill = new SolidBrush(Color.FromArgb(240, Theme.Bg));
             g.FillPath(fill, pp);
-            using var pen = new Pen(Color.FromArgb(200, Theme.Accent), 1.2f);
+            using var pen = new Pen(Color.FromArgb(200, tint), 1.2f);
             g.DrawPath(pen, pp);
         }
         var pulse = (float)(0.5 + 0.5 * Math.Sin(_phase * Math.PI * 8));
-        using (var dot = new SolidBrush(Color.FromArgb((int)(140 + 115 * pulse), Theme.AccentBright)))
+        using (var dot = new SolidBrush(Color.FromArgb((int)(140 + 115 * pulse), tint)))
             g.FillEllipse(dot, pill.Left + 12, pill.Top + PillH / 2 - 4, 8, 8);
         // PArgb bitmap par TextRenderer (GDI) alpha bigaadta hai — GDI+ se likho.
         g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;

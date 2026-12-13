@@ -10,11 +10,56 @@ namespace HarkDesktop;
 // Panel isi ko dikhata hai. Thread-safe: relay thread likhta, UI padhta.
 public static class Activity
 {
-    public sealed record ToolUse(DateTime At, string Cmd, string Detail, long Ms, bool Ok);
+    public sealed record ToolUse(DateTime At, string Cmd, string Detail, long Ms, bool Ok, string Agent = "");
+    // Har agent ka apna hissa: ek ka plan dusre ke upar nahi likhta.
+    public sealed class AgentBoard
+    {
+        public string Name = "", Goal = "", Doing = "", Next = "", Target = "";
+        public DateTime Last;
+    }
+    private static readonly Dictionary<string, AgentBoard> Boards = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly LinkedList<(DateTime At, string Agent, string Text)> Notes = new();
+    public static List<AgentBoard> ActiveAgents(int minutes = 15)
+    {
+        lock (Gate)
+            return Boards.Values.Where(b => DateTime.Now - b.Last < TimeSpan.FromMinutes(minutes))
+                .OrderByDescending(b => b.Last).Select(b => new AgentBoard
+                { Name = b.Name, Goal = b.Goal, Doing = b.Doing, Next = b.Next, Target = b.Target, Last = b.Last }).ToList();
+    }
+    private static AgentBoard BoardOf(string agent)
+    {
+        if (!Boards.TryGetValue(agent, out var b)) Boards[agent] = b = new AgentBoard { Name = agent };
+        b.Last = DateTime.Now;
+        return b;
+    }
+    public static void AddNote(string agent, string text)
+    {
+        lock (Gate)
+        {
+            Notes.AddLast((DateTime.Now, agent, Clip(text, 400)));
+            while (Notes.Count > 30) Notes.RemoveFirst();
+        }
+        Changed?.Invoke();
+    }
+    public static System.Text.Json.Nodes.JsonObject BoardJson()
+    {
+        var agents = new System.Text.Json.Nodes.JsonArray();
+        foreach (var b in ActiveAgents(60))
+            agents.Add(new System.Text.Json.Nodes.JsonObject
+            {
+                ["agent"] = b.Name, ["goal"] = b.Goal, ["doing"] = b.Doing, ["next"] = b.Next,
+                ["window"] = b.Target, ["seconds_ago"] = (int)(DateTime.Now - b.Last).TotalSeconds,
+            });
+        var notes = new System.Text.Json.Nodes.JsonArray();
+        lock (Gate)
+            foreach (var n in Notes)
+                notes.Add($"[{n.At:HH:mm:ss}] {n.Agent}: {n.Text}");
+        return new System.Text.Json.Nodes.JsonObject { ["agents"] = agents, ["notes"] = notes };
+    }
 
     private static readonly object Gate = new();
     private static readonly LinkedList<ToolUse> Tools = new();
-    private const int MaxTools = 12;
+    private const int MaxTools = 60;
 
     public static string Doing { get; private set; } = "";
     public static string NotDoing { get; private set; } = "";
@@ -24,6 +69,7 @@ public static class Activity
     public static string Agent { get; private set; } = "";
     public static void SetAgent(string agent)
     {
+        lock (Gate) BoardOf(agent);
         if (agent == Agent) return;
         Agent = agent;
         Changed?.Invoke();
@@ -46,6 +92,13 @@ public static class Activity
             if (next != null) Next = Clip(next, 260);
             if (usingWhat != null) Using = Clip(usingWhat, 120);
             LastUpdate = DateTime.Now;
+            if (Agent.Length > 0)
+            {
+                var b = BoardOf(Agent);
+                if (goal != null) b.Goal = Goal;
+                if (doing != null) b.Doing = Doing;
+                if (next != null) b.Next = Next;
+            }
         }
         Changed?.Invoke();
     }
@@ -60,6 +113,7 @@ public static class Activity
             var t = Clip(title, 60);
             TargetApp = t.Length > 0 && !t.Equals(label, StringComparison.OrdinalIgnoreCase)
                 ? $"{label} — {t}" : label;
+            if (Agent.Length > 0) BoardOf(Agent).Target = TargetApp;
         }
         Changed?.Invoke();
     }
@@ -79,8 +133,9 @@ public static class Activity
     {
         lock (Gate)
         {
-            Tools.AddFirst(new ToolUse(DateTime.Now, cmd, Clip(detail, 70), ms, ok));
-            while (Tools.Count > MaxTools) Tools.RemoveLast();
+            // Purana upar, naya neeche (panel neeche khiskta jaata hai).
+            Tools.AddLast(new ToolUse(DateTime.Now, cmd, Clip(detail, 70), ms, ok, Agent));
+            while (Tools.Count > MaxTools) Tools.RemoveFirst();
         }
         Changed?.Invoke();
     }
@@ -159,8 +214,20 @@ public sealed class ActivityPanel : Form
     private bool _dirty;
     private float _spinAngle;
     private Rectangle _pauseRect, _closeRect, _sizeRect, _yesRect, _leaseRect, _noRect,
-        _revokeRect, _readRect, _updateRect;
-    private bool _compact;
+        _revokeRect, _readRect, _updateRect, _minRect, _gearRect, _gripRect, _jumpRect,
+        _toolsRect, _folderRect, _logRect, _unblockRect;
+    private bool _compact, _settings, _resizing;
+    private int _toolScroll;               // 0 = sabse naya dikh raha (neeche chipka)
+    private int _lastToolCount;
+    private const int ToolRows = 6;
+    private readonly System.Windows.Forms.Timer _snap = new() { Interval = 15 };
+    private Point _snapFrom, _snapTo;
+    private DateTime _snapStart;
+    public Action? Minimized;              // panel chhupa, H button par wapas
+    public Action? Closed;                 // cross: chhupa, kaam background me chalta rahe
+    public Action? OpenFolder, OpenLog;
+    public Func<List<string>>? BlockedList;
+    public Action? UnblockAll;
     public Action? UpdateClicked;
     public Func<bool>? ReadOnlyState;
     public Action? ToggleReadOnly;
@@ -200,10 +267,26 @@ public sealed class ActivityPanel : Form
         // Mouse wheel / kinare se lambai: Ctrl+wheel par chaudai badlo.
         MouseWheel += (_, e) =>
         {
-            if ((ModifierKeys & Keys.Control) == 0) return;
-            W = Math.Clamp(W + Math.Sign(e.Delta) * 30, 280, 560);
+            if ((ModifierKeys & Keys.Control) == 0)
+            {
+                if (!_toolsRect.Contains(e.Location)) return;
+                var max = Math.Max(0, Activity.RecentTools().Count - ToolRows);
+                _toolScroll = Math.Clamp(_toolScroll + Math.Sign(e.Delta), 0, max);
+                Invalidate();
+                return;
+            }
+            W = Math.Clamp(W + Math.Sign(e.Delta) * 30, 280, 620);
             Width = W;
             Relayout();
+        };
+        // Chhodne par panel narmi se wapas screen ke andar (ease-out, 220 ms).
+        _snap.Tick += (_, _) =>
+        {
+            var t = Math.Min(1.0, (DateTime.Now - _snapStart).TotalMilliseconds / 220.0);
+            var e = 1 - Math.Pow(1 - t, 3);
+            Location = new Point((int)(_snapFrom.X + (_snapTo.X - _snapFrom.X) * e),
+                (int)(_snapFrom.Y + (_snapTo.Y - _snapFrom.Y) * e));
+            if (t >= 1) { _snap.Stop(); Moved?.Invoke(Location); }
         };
         _spin.Tick += (_, _) =>
         {
@@ -315,20 +398,29 @@ public sealed class ActivityPanel : Form
             TextRenderer.DrawText(g, "· " + sub, small, new Point(Pad + 26 + titleW, y + 2),
                 paused ? Theme.Danger : working ? Theme.AccentBright : Theme.Muted);
 
+            // Daayen se: × band (background chalta rahe), □ chhota/bada, – minimize, ⚙ settings, Pause.
             _closeRect = new Rectangle(W - Pad - 20, y, 20, 20);
-            _sizeRect = new Rectangle(_closeRect.Left - 24, y, 20, 20);
-            _pauseRect = new Rectangle(_sizeRect.Left - 70, y - 1, 64, 22);
+            _sizeRect = new Rectangle(_closeRect.Left - 22, y, 20, 20);
+            _minRect = new Rectangle(_sizeRect.Left - 22, y, 20, 20);
+            _gearRect = new Rectangle(_minRect.Left - 24, y, 20, 20);
+            _pauseRect = new Rectangle(_gearRect.Left - 68, y - 1, 62, 22);
             using (var sz = new Pen(Theme.Muted, 1.4f))
             {
                 var b = Rectangle.Inflate(_sizeRect, -5, -5);
-                if (_compact) g.DrawRectangle(sz, b);
-                else g.DrawLine(sz, b.Left, b.Bottom - 2, b.Right, b.Bottom - 2);
+                if (_compact) { g.DrawRectangle(sz, b); }
+                else { g.DrawRectangle(sz, b.Left + 2, b.Top, b.Width - 2, b.Height - 2); g.DrawRectangle(sz, b.Left, b.Top + 2, b.Width - 2, b.Height - 2); }
+                var m = Rectangle.Inflate(_minRect, -5, -5);
+                g.DrawLine(sz, m.Left, m.Bottom - 1, m.Right, m.Bottom - 1);
             }
-            using (var path = Theme.Rounded(_pauseRect, 11))
-            using (var fill = new SolidBrush(paused ? Theme.Accent : Theme.Surface2))
-                g.FillPath(fill, path);
-            TextRenderer.DrawText(g, paused ? "Resume" : "Pause", small, _pauseRect,
-                Theme.Text, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+            using (var gf = new Font("Segoe UI Symbol", 10.5f))
+                TextRenderer.DrawText(g, "⚙", gf, _gearRect, _settings ? Theme.Accent : Theme.Muted,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+            if (UpdateText.StartsWith("Naya"))
+            {
+                using var nd = new SolidBrush(Theme.Accent);
+                g.FillEllipse(nd, _gearRect.Right - 6, _gearRect.Top + 1, 6, 6);
+            }
+            Pill(g, _pauseRect, paused ? "Resume" : "Pause", paused ? Theme.Accent : Theme.Surface2);
             using var x = new Pen(Theme.Muted, 1.6f);
             g.DrawLine(x, _closeRect.Left + 6, _closeRect.Top + 6, _closeRect.Right - 6, _closeRect.Bottom - 6);
             g.DrawLine(x, _closeRect.Right - 6, _closeRect.Top + 6, _closeRect.Left + 6, _closeRect.Bottom - 6);
@@ -386,6 +478,39 @@ public sealed class ActivityPanel : Form
         }
         y += 30;
 
+        if (_settings) return SettingsView(g, draw, y, inner);
+
+        // Kai agent saath ho to har ek ki apni line (apne rang ke bindu ke saath).
+        var agents = Activity.ActiveAgents();
+        if (agents.Count > 1)
+        {
+            using var lf = new Font("Segoe UI Semibold", 7.5f);
+            using var nf = new Font("Segoe UI Semibold", 8.5f);
+            using var bf = new Font("Segoe UI", 8.5f);
+            var h = 26 + agents.Count * 34;
+            if (draw)
+            {
+                var rect = new Rectangle(Pad, y, inner, h);
+                using var path = Theme.Rounded(rect, 10);
+                using var fill = new SolidBrush(Theme.Surface);
+                g.FillPath(fill, path);
+                TextRenderer.DrawText(g, $"AGENTS · {agents.Count} saath", lf, new Point(rect.Left + 12, rect.Top + 7), Theme.Muted);
+                var ay = rect.Top + 24;
+                foreach (var a in agents)
+                {
+                    using var dot = new SolidBrush(Theme.AgentColor(a.Name));
+                    g.FillEllipse(dot, rect.Left + 12, ay + 4, 8, 8);
+                    TextRenderer.DrawText(g, a.Name, nf, new Point(rect.Left + 26, ay), Theme.Text);
+                    var aWhere = a.Target.Length > 0 ? " · " + a.Target : "";
+                    TextRenderer.DrawText(g, (a.Doing.Length > 0 ? a.Doing : "—") + aWhere, bf,
+                        new Rectangle(rect.Left + 26, ay + 15, inner - 40, 16), Theme.Muted,
+                        TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
+                    ay += 34;
+                }
+            }
+            y += h + 8;
+        }
+
         if (_compact)
         {
             var line = Activity.Doing.Length > 0 ? Activity.Doing : working ? "Command chal raha hai…" : "Taiyaar";
@@ -423,9 +548,22 @@ public sealed class ActivityPanel : Form
             y = Section(g, draw, y, inner, "AAGE KI SOCH", Activity.Next, Theme.Muted, null);
 
         // Tools — chhoti suchi
-        var tools = Activity.RecentTools().Take(5).ToList();
+        var all = Activity.RecentTools();
+        // Naya aaya aur malik upar scroll kiya hai to jagah wahi rahe.
+        if (_toolScroll > 0 && all.Count > _lastToolCount) _toolScroll += all.Count - _lastToolCount;
+        _lastToolCount = all.Count;
+        _toolScroll = Math.Clamp(_toolScroll, 0, Math.Max(0, all.Count - ToolRows));
+        var tools = all.Skip(Math.Max(0, all.Count - ToolRows - _toolScroll)).Take(ToolRows).ToList();
+        _jumpRect = Rectangle.Empty;
         if (tools.Count > 0)
         {
+            _toolsRect = new Rectangle(0, y, W, 18 + tools.Count * 19);
+            if (draw && all.Count > ToolRows)
+            {
+                using var tf = new Font("Segoe UI", 7.5f);
+                TextRenderer.DrawText(g, $"{all.Count} me se · wheel se upar-neeche", tf,
+                    new Point(Pad + 44, y), Theme.Muted);
+            }
             if (draw)
             {
                 using var label = new Font("Segoe UI Semibold", 7.5f);
@@ -451,6 +589,13 @@ public sealed class ActivityPanel : Form
                 }
                 y += 19;
             }
+            if (_toolScroll > 0)
+            {
+                // Neeche jaane ka button: sabse naye par wapas.
+                _jumpRect = new Rectangle(W / 2 - 52, y - 2, 104, 22);
+                if (draw) Pill(g, _jumpRect, $"↓ naya ({_toolScroll})", Theme.Accent);
+                y += 24;
+            }
             y += 4;
         }
 
@@ -458,15 +603,67 @@ public sealed class ActivityPanel : Form
         {
             using var tiny = new Font("Segoe UI", 7.5f);
             TextRenderer.DrawText(g, $"v{Program.Version} · Ctrl+Alt+P = turant Pause",
-                tiny, new Point(Pad, y + 5), Color.FromArgb(0x5C, 0x67, 0x7D));
-            var label = UpdateText.Length > 0 ? UpdateText : "Update dekho";
-            using var small = new Font("Segoe UI", 8.5f);
-            var uw = TextRenderer.MeasureText(label, small).Width + 22;
-            _updateRect = new Rectangle(W - Pad - uw, y, uw, 22);
-            Pill(g, _updateRect, label, UpdateText.StartsWith("Naya") ? Theme.Accent : Theme.Surface2);
+                tiny, new Point(Pad, y + 5), Theme.Offline);
+            DrawGrip(g, y);
         }
+        _updateRect = Rectangle.Empty;
         y += 28;
         return y + 6;
+    }
+
+    private void DrawGrip(Graphics g, int y)
+    {
+        _gripRect = new Rectangle(W - 18, y + 10, 16, 16);
+        using var p = new Pen(Theme.Offline, 1.3f);
+        for (var i = 0; i < 3; i++)
+            g.DrawLine(p, _gripRect.Right - 3 - i * 4, _gripRect.Bottom - 3, _gripRect.Right - 3, _gripRect.Bottom - 3 - i * 4);
+    }
+
+    // Settings: zaroori cheezein ek jagah — update, sirf-dekhna, folder, log,
+    // band kiye agent, shortcut. Seedha bahar Update button ab nahi.
+    private int SettingsView(Graphics g, bool draw, int y, int inner)
+    {
+        using var lf = new Font("Segoe UI Semibold", 7.5f);
+        using var bf = new Font("Segoe UI", 9f);
+        void Row(string label, string value, ref Rectangle btn, string btnText, Color fill)
+        {
+            if (draw)
+            {
+                var rect = new Rectangle(Pad, y, inner, 48);
+                using var path = Theme.Rounded(rect, 10);
+                using var f = new SolidBrush(Theme.Surface);
+                g.FillPath(f, path);
+                TextRenderer.DrawText(g, label, lf, new Point(rect.Left + 12, rect.Top + 7), Theme.Muted);
+                TextRenderer.DrawText(g, value, bf, new Rectangle(rect.Left + 12, rect.Top + 22, inner - 130, 18),
+                    Theme.Text, TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
+                var bw = TextRenderer.MeasureText(btnText, bf).Width + 22;
+                btn = new Rectangle(rect.Right - 12 - bw, rect.Top + 13, bw, 22);
+                Pill(g, btn, btnText, fill);
+            }
+            y += 56;
+        }
+        var up = UpdateText.Length > 0 ? UpdateText : $"v{Program.Version} chal raha hai";
+        Row("UPDATE", up, ref _updateRect, UpdateText.StartsWith("Naya") ? "Update karo" : "Update dekho",
+            UpdateText.StartsWith("Naya") ? Theme.Accent : Theme.Surface2);
+        var ro = ReadOnlyState?.Invoke() ?? false;
+        var dummy = Rectangle.Empty;
+        Row("CONTROL", ro ? "Sirf-dekhna chalu: agent dekh sakta hai, chhoo nahi sakta" : "Agent dekh aur chala sakta hai (ijazat se)",
+            ref dummy, ro ? "Control kholo" : "Sirf-dekhna", ro ? Theme.Warning : Theme.Surface2);
+        if (draw) _readRect = dummy;
+        Row("FILES", "Downloads\\HarkDesktop — agent sirf yahin rakhta/leta hai", ref _folderRect, "Folder kholo", Theme.Surface2);
+        Row("LOG", "Kya hua, kab hua — saaf record", ref _logRect, "Log kholo", Theme.Surface2);
+        var blocked = BlockedList?.Invoke() ?? new List<string>();
+        Row("BAND KIYE AGENT", blocked.Count == 0 ? "Koi nahi" : string.Join(", ", blocked), ref _unblockRect,
+            "Sab kholo", blocked.Count == 0 ? Theme.Surface : Theme.Surface2);
+        if (blocked.Count == 0) _unblockRect = Rectangle.Empty;
+        if (draw)
+        {
+            using var tf = new Font("Segoe UI", 8f);
+            TextRenderer.DrawText(g, "Ctrl+Alt+P turant Pause · × band karne par bhi kaam background me chalta hai · H button se panel wapas",
+                tf, new Rectangle(Pad, y, inner, 34), Theme.Muted, TextFormatFlags.WordBreak);
+            DrawGrip(g, y + 20);
+        }
+        return y + 52;
     }
 
     private static void Pill(Graphics g, Rectangle r, string text, Color fill)
@@ -475,7 +672,7 @@ public sealed class ActivityPanel : Form
         using var b = new SolidBrush(fill);
         g.FillPath(b, path);
         using var f = new Font("Segoe UI Semibold", 8.5f);
-        TextRenderer.DrawText(g, text, f, r, Theme.Text,
+        TextRenderer.DrawText(g, text, f, r, Theme.OnFill(fill),
             TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
     }
 
@@ -520,15 +717,22 @@ public sealed class ActivityPanel : Form
         if (_revokeRect.Contains(e.Location)) { Permission.Revoke(); return; }
         if (_readRect.Contains(e.Location)) { ToggleReadOnly?.Invoke(); _dirty = true; return; }
         if (_updateRect.Contains(e.Location)) { UpdateClicked?.Invoke(); return; }
+        if (_gearRect.Contains(e.Location)) { _settings = !_settings; Relayout(); return; }
+        if (_minRect.Contains(e.Location)) { Hide(); Minimized?.Invoke(); return; }
+        if (_jumpRect.Contains(e.Location)) { _toolScroll = 0; Invalidate(); return; }
+        if (_folderRect.Contains(e.Location) && _settings) { OpenFolder?.Invoke(); return; }
+        if (_logRect.Contains(e.Location) && _settings) { OpenLog?.Invoke(); return; }
+        if (_unblockRect.Contains(e.Location) && _settings) { UnblockAll?.Invoke(); Relayout(); return; }
+        if (_gripRect.Contains(e.Location)) { _resizing = true; _dragFrom = e.Location; return; }
         if (_sizeRect.Contains(e.Location))
         {
             _compact = !_compact;
-            W = _compact ? 300 : 360;
+            W = _compact ? 300 : Math.Max(W, 360);
             Width = W;
             Relayout();
             return;
         }
-        if (_closeRect.Contains(e.Location)) { Hide(); return; }
+        if (_closeRect.Contains(e.Location)) { Hide(); Closed?.Invoke(); return; }
         _dragging = true;
         _dragFrom = e.Location;
     }
@@ -536,21 +740,53 @@ public sealed class ActivityPanel : Form
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
-        var hot = new[] { _pauseRect, _closeRect, _sizeRect, _yesRect, _leaseRect, _noRect, _revokeRect, _readRect, _updateRect };
-        Cursor = hot.Any(r => r.Contains(e.Location)) ? Cursors.Hand : Cursors.Default;
+        var hot = new[] { _pauseRect, _closeRect, _sizeRect, _yesRect, _leaseRect, _noRect, _revokeRect, _readRect,
+            _updateRect, _minRect, _gearRect, _jumpRect, _folderRect, _logRect, _unblockRect };
+        Cursor = _gripRect.Contains(e.Location) || _resizing ? Cursors.SizeNWSE
+            : hot.Any(r => r.Contains(e.Location)) ? Cursors.Hand : Cursors.Default;
+        if (_resizing)
+        {
+            W = Math.Clamp(e.X + 4, 280, 620);
+            Width = W;
+            Relayout();
+            return;
+        }
         if (!_dragging) return;
-        Location = new Point(Left + e.X - _dragFrom.X, Top + e.Y - _dragFrom.Y);
+        // Ghaseetne me aadhe se zyada screen ke bahar nahi jaata.
+        var want = new Point(Left + e.X - _dragFrom.X, Top + e.Y - _dragFrom.Y);
+        var vs = SystemInformation.VirtualScreen;
+        Location = new Point(Math.Clamp(want.X, vs.Left - Width / 2, vs.Right - Width / 2),
+            Math.Clamp(want.Y, vs.Top, vs.Bottom - Math.Min(Height / 2, 120)));
     }
 
     protected override void OnMouseUp(MouseEventArgs e)
     {
         base.OnMouseUp(e);
-        if (_dragging) { _dragging = false; Moved?.Invoke(Location); }
+        if (_resizing) { _resizing = false; return; }
+        if (!_dragging) return;
+        _dragging = false;
+        SnapIntoView();
+    }
+
+    // Selftest ke liye bhi khule.
+    public bool SettingsOpen { get => _settings; set { _settings = value; Relayout(); } }
+    public int ToolScroll { get => _toolScroll; set { _toolScroll = value; Relayout(); } }
+    public bool Snapping => _snap.Enabled;
+
+    public void SnapIntoView()
+    {
+        // Jis screen par hai uske kaam-kshetra me poora aa jaaye — narmi se.
+        var wa = Screen.FromPoint(new Point(Left + Width / 2, Top + 20)).WorkingArea;
+        var to = new Point(Math.Clamp(Left, wa.Left + 4, Math.Max(wa.Left + 4, wa.Right - Width - 4)),
+            Math.Clamp(Top, wa.Top + 4, Math.Max(wa.Top + 4, wa.Bottom - Height - 4)));
+        if (to == Location) { Moved?.Invoke(Location); return; }
+        _snapFrom = Location; _snapTo = to; _snapStart = DateTime.Now;
+        _snap.Start();
     }
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) { _coalesce.Dispose(); _spin.Dispose(); }
+        if (disposing) { _coalesce.Dispose(); _spin.Dispose(); _snap.Dispose(); }
         base.Dispose(disposing);
     }
 }

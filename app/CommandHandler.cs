@@ -28,7 +28,7 @@ public sealed class CommandHandler
     };
     private static readonly HashSet<string> ReadCmds = new()
     {
-        "screen", "screenshot", "screenshot_chunk", "windows", "list_files", "wait_for", "outcome", "file_info", "map",
+        "screen", "screenshot", "screenshot_chunk", "windows", "list_files", "wait_for", "outcome", "file_info", "map", "board",
     };
 
     public CommandHandler(Config cfg, Func<bool> isPaused, Action<string> onActivity,
@@ -43,9 +43,50 @@ public sealed class CommandHandler
         _onMarker = onMarker;
     }
 
+    // Bada jawab relay me beech me girta hai (asli PC par naap: 1,369 byte ke
+    // gunaank par toot). Isliye naya helper `_pieces` bheje to har bada jawab
+    // gzip karke PC par rakho, aur sirf chhota lifafa bhejo; helper chhote
+    // tukde (`piece`, padhne wala, dobara maangna surakshit) kheenchta hai.
     public JsonNode Execute(string cmd, JsonObject args)
     {
+        if (cmd == "piece")
+            return BigStore.Piece(args["id"]?.GetValue<string>() ?? "",
+                args["offset"]?.GetValue<int>() ?? 0, args["len"]?.GetValue<int>() ?? 4096);
+        var pieces = args["_pieces"]?.GetValue<bool>() ?? false;
+        args.Remove("_pieces");
+        var res = ExecuteCore(cmd, args);
+        if (!pieces) return res;
+        var json = res.ToJsonString();
+        return json.Length <= BigStore.InlineLimit ? res : BigStore.Wrap(json);
+    }
+
+    // Likhne ki lease: ek window par ek samay ek hi agent likhe (20 s, har
+    // action par taaza). Padhna sab kar sakte hain.
+    private static readonly Dictionary<IntPtr, (string Agent, DateTime Until)> WriteLease = new();
+    [ThreadStatic] private static bool _writing;
+    public static void ResetLeases() { lock (WriteLease) WriteLease.Clear(); }
+    private static void ClaimWindow(IntPtr handle)
+    {
+        var me = Activity.Agent;
+        lock (WriteLease)
+        {
+            if (WriteLease.TryGetValue(handle, out var l) && l.Until > DateTime.Now
+                && !l.Agent.Equals(me, StringComparison.OrdinalIgnoreCase))
+                throw new CommandError("LEASE_BUSY",
+                    $"is window ki likhne ki lease \"{l.Agent}\" ke paas hai ({(int)(l.Until - DateTime.Now).TotalSeconds}s) — padh sakte ho, likhne ke liye ruko ya board dekho");
+            WriteLease[handle] = (me, DateTime.Now.AddSeconds(20));
+        }
+    }
+
+    private JsonNode ExecuteCore(string cmd, JsonObject args)
+    {
         if (cmd == "status") return Status();
+        if (cmd == "board")
+        {
+            if (args["note"]?.GetValue<string>() is { Length: > 0 } note)
+                Activity.AddNote((args["_agent"]?.GetValue<string>() ?? "agent").Trim(), note);
+            return Activity.BoardJson();
+        }
         // Agent apni soch batata hai — Pause me bhi chalta hai (sirf panel badalta hai).
         if (cmd is "plan" or "narrate") return Plan(args);
         if (cmd == "outcome")
@@ -60,6 +101,7 @@ public sealed class CommandHandler
             throw new CommandError("READ_ONLY", "malik ne sirf-dekhna (read-only) chalu kiya hai — control band hai");
         Activity.SetAgent(agent);
         // Duplicate-rok: wahi _rid dobara aaye to dobara mat chalao.
+        _writing = WriteCmds.Contains(cmd);
         var rid = args["_rid"]?.GetValue<string>();
         if (rid != null && !Outcomes.ValidRid(rid)) rid = null;
         if (rid != null && WriteCmds.Contains(cmd) && !Outcomes.TryBegin(rid, out var seen))
@@ -199,6 +241,7 @@ public sealed class CommandHandler
             var fg = Native.GetForegroundWindow();
             var (_, fgProc) = Native.WindowProcess(fg);
             Activity.SetTarget(fg, fgProc, Native.WindowTitle(fg));
+            if (_writing) ClaimWindow(fg);
             return (_screen.Capture(), false);
         }
         var match = Native.VisibleWindows().FirstOrDefault(w =>
@@ -208,6 +251,7 @@ public sealed class CommandHandler
             throw new CommandError("not_found",
                 "is naam ki window nahi mili — windows suchi dekho");
         Activity.SetTarget(match.Handle, match.Process, match.Title);
+        if (_writing) ClaimWindow(match.Handle);
         var snap = _screen.CaptureWindow(match.Handle);
         return (snap, match.Handle != Native.GetForegroundWindow());
     }

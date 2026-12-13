@@ -252,6 +252,83 @@ public static class SelfTest
                 $"h={panel.Height}, rang={colors.Count}, focus same={fgSame} (pehle \"{Native.WindowTitle(fgBefore)}\", ab \"{Native.WindowTitle(Native.GetForegroundWindow())}\")");
         });
 
+        Check("bada jawab: chhote tukdon me, gzip + sha256 milta hai", () =>
+        {
+            var direct = Cmd("screen", W(new JsonObject())).ToJsonString();
+            var env = Cmd("screen", W(new JsonObject { ["_pieces"] = true }));
+            if (env["_big"] == null) return (false, "lifafa nahi aaya: " + env.ToJsonString()[..Math.Min(200, env.ToJsonString().Length)]);
+            var total = env["bytes"]!.GetValue<int>();
+            var buf = new List<byte>();
+            var calls = 0;
+            while (buf.Count < total)
+            {
+                var p = Cmd("piece", new JsonObject { ["id"] = env["_big"]!.GetValue<string>(), ["offset"] = buf.Count, ["len"] = 700 });
+                buf.AddRange(Convert.FromBase64String(p["b64"]!.GetValue<string>()));
+                calls++;
+            }
+            var sha = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(buf.ToArray())).ToLowerInvariant();
+            using var gz = new System.IO.Compression.GZipStream(new MemoryStream(buf.ToArray()), System.IO.Compression.CompressionMode.Decompress);
+            using var sr = new StreamReader(gz);
+            var back = JsonNode.Parse(sr.ReadToEnd())!.AsObject();
+            var ok = sha == env["sha256"]!.GetValue<string>() && back["lines"] is JsonArray;
+            return (ok, $"seedha {direct.Length} B, lifafa {env.ToJsonString().Length} B, gzip {total} B, {calls} tukde x700 B, sha256 mila={ok}");
+        });
+
+        Check("likhne ki lease: dusra agent usi window par = LEASE_BUSY", () =>
+        {
+            CommandHandler.ResetLeases();
+            var first = Cmd("screen", W(new JsonObject { ["_agent"] = "AgentA" }));
+            var dabao = (first["lines"] as JsonArray)!.Select(n => n!.GetValue<string>()).First(l => l.Contains("Dabao")).Split(' ')[0];
+            Cmd("tap", W(new JsonObject { ["ref"] = dabao, ["_agent"] = "AgentA" }));
+            try
+            {
+                Cmd("screen", W(new JsonObject { ["_agent"] = "AgentB" })); // padhna chalega
+                Cmd("tap", W(new JsonObject { ["ref"] = dabao, ["_agent"] = "AgentB" }));
+                return (false, "AgentB ka tap chal gaya — lease ne roka nahi");
+            }
+            catch (CommandError e) when (e.Code == "LEASE_BUSY")
+            {
+                var board = Cmd("board", new JsonObject { ["_agent"] = "AgentB", ["note"] = "A ka kaam khatam hone tak ruka" });
+                var agents = (board["agents"] as JsonArray)!.Count;
+                CommandHandler.ResetLeases();
+                return (agents >= 2, $"B ka padhna chala, likhna roka: {e.Message[..Math.Min(70, e.Message.Length)]}…; board agents={agents}, notes={(board["notes"] as JsonArray)!.Count}");
+            }
+        });
+
+        Check("panel: settings, tools scroll, aadha-bahar se narmi se wapas", () =>
+        {
+            for (var i = 0; i < 14; i++) Activity.AddTool("screen", $"tool {i}", 100 + i, true);
+            Activity.SetAgent("AgentA"); Activity.SetPlan(null, "Notepad me likh raha", null, null, null);
+            Activity.SetAgent("AgentB"); Activity.SetPlan(null, "Chrome padh raha", null, null, null);
+            using var panel = new ActivityPanel(() => true, () => false, () => { });
+            panel.ShowAt(null);
+            for (var i = 0; i < 6; i++) { Application.DoEvents(); Thread.Sleep(50); }
+            var outDir = Path.GetDirectoryName(Path.GetFullPath(Environment.GetEnvironmentVariable("HARK_SELFTEST_OUT") ?? "selftest.json"))!;
+            void Save(string name)
+            {
+                using var b = new Bitmap(panel.Width, panel.Height);
+                panel.DrawToBitmap(b, new Rectangle(0, 0, b.Width, b.Height));
+                b.Save(Path.Combine(outDir, name), System.Drawing.Imaging.ImageFormat.Png);
+            }
+            Save("panel-live.png");
+            var hLive = panel.Height;
+            panel.ToolScroll = 5;
+            for (var i = 0; i < 4; i++) { Application.DoEvents(); Thread.Sleep(40); }
+            Save("panel-scroll.png");
+            panel.SettingsOpen = true;
+            for (var i = 0; i < 4; i++) { Application.DoEvents(); Thread.Sleep(40); }
+            Save("panel-settings.png");
+            var hSet = panel.Height;
+            panel.SettingsOpen = false;
+            var wa = Screen.FromControl(panel).WorkingArea;
+            panel.Location = new Point(wa.Right - panel.Width / 2, wa.Bottom - 60);
+            panel.SnapIntoView();
+            var sw = Stopwatch.StartNew();
+            while (panel.Snapping && sw.ElapsedMilliseconds < 2000) { Application.DoEvents(); Thread.Sleep(15); }
+            var inside = wa.Contains(panel.Bounds) || (panel.Height > wa.Height && panel.Left >= wa.Left && panel.Right <= wa.Right);
+            return (inside && hSet != hLive, $"live h={hLive}, settings h={hSet}, aadha bahar se {sw.ElapsedMilliseconds} ms me andar={inside}");
+        });
+
         Check("floating Pause button dikhta hai", () =>
         {
             using var fb = new FloatingButton(() => { }, _ => { }, new ContextMenuStrip());

@@ -42,6 +42,20 @@ public sealed class TrayApp : ApplicationContext
             Log.Write($"sirf-dekhna: {(_cfg.ReadOnly ? "CHALU" : "BAND")}");
         };
         _panel.UpdateClicked = () => _ = UpdateFromPanel();
+        _panel.Minimized = () => { if (!_floating.Visible) SetFloatingVisible(true); };
+        _panel.Closed = () =>
+        {
+            if (!_floating.Visible) SetFloatingVisible(true);
+            _icon?.ShowBalloonTip(3500, "HarkDesktop", "Panel band hua, kaam background me chal raha hai. H button par click = panel wapas.", ToolTipIcon.Info);
+        };
+        _panel.OpenFolder = () =>
+        {
+            Directory.CreateDirectory(PathGuard.DefaultInbox);
+            System.Diagnostics.Process.Start("explorer.exe", PathGuard.DefaultInbox);
+        };
+        _panel.OpenLog = () => System.Diagnostics.Process.Start("explorer.exe", Config.Dir);
+        _panel.BlockedList = () => _cfg.BlockedAgents.ToList();
+        _panel.UnblockAll = () => { _cfg.BlockedAgents.Clear(); _cfg.Save(); };
         // Ijazat ka sawaal aaye to panel saamne (bina focus chhine) + awaaz-rahit khabar.
         Permission.Changed += () => _ui.Post(_ =>
         {
@@ -64,7 +78,7 @@ public sealed class TrayApp : ApplicationContext
         _icon.DoubleClick += (_, _) => ShowForm();
 
         _floating = new FloatingButton(
-            onClick: TogglePause,
+            onClick: () => { if (_panel.Visible) _panel.Hide(); else ShowPanel(); }, // H = panel aage/peeche; Pause panel/menu/Ctrl+Alt+P se
             onMoved: pos => { _cfg.FloatX = pos.X; _cfg.FloatY = pos.Y; _cfg.Save(); },
             menu: BuildFloatingMenu());
 

@@ -318,6 +318,10 @@ python3 helper/harkdesktop.py plan <pc> --goal "GitHub repo ka README sudhaarna"
 
 **Background kholna.** `open --background` app ko minimized-bina-focus kholta hai; app phir bhi saamne aaye to peeche bhej kar malik ki window wapas. Jawab me `background` aur `focus_restored` sach batate hain.
 
+**Bada jawab ab kabhi nahi tootta (v0.5).** Helper har command ke saath `_pieces` bhejta hai; PC bada jawab gzip karke rakhta hai aur chhota lifafa deta hai, helper `piece` se chhote tukde kheenchta hai (toota tukda hi dobara, chhota karke), sha256 milaata hai. Screen, screenshot, shell, batch sab par.
+
+**Kai agent saath (v0.5).** `HARKDESKTOP_AGENT=naam` set karo. Padhna sab kar sakte hain; ek window par likhna ek samay ek agent (20 s lease, har action par taaza) — dusre ko `LEASE_BUSY`. Kaam se pehle `board <pc>` dekho (kaun kis window me kya kar raha), natija `board <pc> --note "..."` me rakho. Panel par har agent apne rang me dikhta hai, glow bhi usi rang ka.
+
 **Teesra raasta — naksha (screenshot se pehle).** Kram: 1) `screen` (UIA, sabse sasta) → 2) khaali aaye to jawab me apne aap `map` aata hai, ya khud `map <pc> --window X` → 3) tab bhi kaam na bane tabhi `screenshot`. `map` PC par hi: Chromium ko UIA sandesh se jagata hai, Win32 child windows padhta hai (`@w`), aur Windows ki apni OCR se shabd + jagah nikalta hai (`@o`, `[box]` = shayad button/field, andaaza). Tasveer agent tak nahi jaati, kuch KB text. Badlav na ho to `unchanged: true`. `tap <pc> @o4` / `type <pc> --ref @o2 ...` chalte hain.
 
 **Khaali dhacha?** `empty_reason` padho (minimize / Chromium accessibility band / custom-drawn). Chromium pehli baar khaali ho to app khud 0.7s baad ek baar aur padhta hai.

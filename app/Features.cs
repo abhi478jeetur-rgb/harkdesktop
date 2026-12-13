@@ -93,6 +93,52 @@ public static class Outcomes
 // rehti hai, jawab me sirf pehla tukda (24 KB) + ginati + sha256. Baaki
 // tukde "screenshot_chunk" se — padhne wala command, retry surakshit.
 // ---------------------------------------------------------------------------
+public static class BigStore
+{
+    public const int InlineLimit = 900;
+    private static readonly object Gate = new();
+    private static readonly Dictionary<string, (byte[] Data, DateTime At)> Items = new();
+
+    public static JsonObject Wrap(string json)
+    {
+        var raw = System.Text.Encoding.UTF8.GetBytes(json);
+        using var ms = new MemoryStream();
+        using (var gz = new System.IO.Compression.GZipStream(ms, System.IO.Compression.CompressionLevel.Fastest, true))
+            gz.Write(raw, 0, raw.Length);
+        var data = ms.ToArray();
+        var id = Guid.NewGuid().ToString("N")[..12];
+        lock (Gate)
+        {
+            foreach (var old in Items.Where(s => DateTime.UtcNow - s.Value.At > TimeSpan.FromMinutes(5)).Select(s => s.Key).ToList())
+                Items.Remove(old);
+            while (Items.Count >= 16) Items.Remove(Items.OrderBy(s => s.Value.At).First().Key);
+            Items[id] = (data, DateTime.UtcNow);
+        }
+        return new JsonObject
+        {
+            ["_big"] = id,
+            ["bytes"] = data.Length,
+            ["raw_bytes"] = raw.Length,
+            ["sha256"] = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(data)).ToLowerInvariant(),
+        };
+    }
+
+    public static JsonObject Piece(string id, int offset, int len)
+    {
+        byte[] data;
+        lock (Gate)
+        {
+            if (!Items.TryGetValue(id, out var s))
+                throw new CommandError("big_expired", "ye jawab ab PC par nahi (5 min) — command dobara padho");
+            data = s.Data;
+        }
+        len = Math.Clamp(len, 256, 16 * 1024);
+        if (offset < 0 || offset > data.Length) throw new CommandError("bad_args", "offset galat");
+        var n = Math.Min(len, data.Length - offset);
+        return new JsonObject { ["offset"] = offset, ["b64"] = Convert.ToBase64String(data, offset, n) };
+    }
+}
+
 public static class ShotStore
 {
     public const int ChunkBytes = 24 * 1024;

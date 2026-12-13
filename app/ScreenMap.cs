@@ -28,14 +28,22 @@ public static class ScreenMap
     private static string _lastHash = "";
     private static IntPtr _lastHandle;
     private static List<Item> _lastItems = new();
+    private static Rectangle _mapWindowRect;
+    private static IntPtr _mapHandle;
 
     public static bool IsMapRef(string r) => r.StartsWith("@o") || r.StartsWith("@w");
 
     public static Rectangle Resolve(string r)
     {
         lock (Gate)
-            return _refs.TryGetValue(r, out var b) ? b
-                : throw new CommandError("stale_ref", $"{r} purane naksha ka hai — dobara 'map' ya 'screen' lo");
+        {
+            if (!_refs.TryGetValue(r, out var b))
+                throw new CommandError("stale_ref", $"{r} purane naksha ka hai — dobara 'map' ya 'screen' lo");
+            // Andha click kabhi nahi: naksha ke baad window hili/badli to ruk jao.
+            if (r.StartsWith("@o") && (!Native.GetWindowRectPublic(_mapHandle, out var now) || now != _mapWindowRect))
+                throw new CommandError("stale_ref", "naksha banne ke baad window hili ya badli — naya 'map' lo, purane nishaan par click nahi karunga");
+            return b;
+        }
     }
 
     // ---------- Parat 1: Chromium accessibility jagana ----------
@@ -144,10 +152,13 @@ public static class ScreenMap
             lines.Add($"{r} [{it.Kind}] \"{label}\" ({cx},{cy}) tap");
             final.Add(it with { Ref = r });
         }
+        Native.GetWindowRectPublic(handle, out var wr);
         lock (Gate)
         {
             _refs = refs;
             _lastItems = final;
+            _mapWindowRect = wr;
+            _mapHandle = handle;
         }
         return new JsonObject
         {

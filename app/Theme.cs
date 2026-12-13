@@ -8,18 +8,42 @@ namespace HarkDesktop;
 // sab custom drawing, system font (Segoe UI).
 public static class Theme
 {
-    public static readonly Color Bg = Color.FromArgb(0x0B, 0x0E, 0x14);
-    public static readonly Color Surface = Color.FromArgb(0x14, 0x19, 0x26);
-    public static readonly Color Surface2 = Color.FromArgb(0x1B, 0x22, 0x33);
-    public static readonly Color Border = Color.FromArgb(0x26, 0x30, 0x4A);
-    public static readonly Color Text = Color.FromArgb(0xF2, 0xF5, 0xFA);
-    public static readonly Color Muted = Color.FromArgb(0x93, 0xA0, 0xB8);
-    public static readonly Color Accent = Color.FromArgb(0x2E, 0x7C, 0xF6);
-    public static readonly Color AccentBright = Color.FromArgb(0x5E, 0xA1, 0xFF);
-    public static readonly Color Success = Color.FromArgb(0x2F, 0xBF, 0x71);
-    public static readonly Color Warning = Color.FromArgb(0xF5, 0xA5, 0x24);
-    public static readonly Color Danger = Color.FromArgb(0xF0, 0x45, 0x3A);
-    public static readonly Color Offline = Color.FromArgb(0x6B, 0x76, 0x86);
+    // Malik ki di hui UI-kit (2026-12-13): Espresso/Chestnut zameen,
+    // Lemon accent, Pistachio/Tangerine/Raspberry haalat ke rang, Ivory text.
+    public static readonly Color Bg = Color.FromArgb(0x24, 0x20, 0x20);        // Espresso se gehra
+    public static readonly Color Surface = Color.FromArgb(0x31, 0x2C, 0x2C);   // Espresso #312C2C
+    public static readonly Color Surface2 = Color.FromArgb(0x51, 0x4A, 0x4A);  // Chestnut #514A4A
+    public static readonly Color Border = Color.FromArgb(0x45, 0x3E, 0x3E);
+    public static readonly Color Text = Color.FromArgb(0xFF, 0xFF, 0xF5);      // Ivory
+    public static readonly Color Muted = Color.FromArgb(0xB8, 0xAF, 0xA3);
+    public static readonly Color Accent = Color.FromArgb(0xF5, 0xD8, 0x67);    // Lemon
+    public static readonly Color AccentBright = Color.FromArgb(0xF9, 0xEB, 0xAD); // Air Lemon
+    public static readonly Color Success = Color.FromArgb(0x9A, 0xAB, 0x63);   // Pistachio
+    public static readonly Color Warning = Color.FromArgb(0xE4, 0x9B, 0x56);   // Tangerine
+    public static readonly Color Danger = Color.FromArgb(0xE4, 0x80, 0x9A);    // Raspberry
+    public static readonly Color Offline = Color.FromArgb(0x7A, 0x72, 0x6E);
+    public static readonly Color Ink = Color.FromArgb(0x31, 0x2C, 0x2C);       // halke rang par text
+
+    // Har agent ka apna rang (naam se pakka): glow, cursor, panel bindu.
+    private static readonly Color[] AgentPalette =
+    {
+        Color.FromArgb(0xF5, 0xD8, 0x67), Color.FromArgb(0x9A, 0xAB, 0x63),
+        Color.FromArgb(0xE4, 0x9B, 0x56), Color.FromArgb(0xE4, 0x80, 0x9A),
+        Color.FromArgb(0x7F, 0xB8, 0xD6), Color.FromArgb(0xB3, 0x9D, 0xDB),
+    };
+    public static Color AgentColor(string? agent)
+    {
+        if (string.IsNullOrWhiteSpace(agent)) return Accent;
+        var h = 0;
+        foreach (var c in agent.ToLowerInvariant()) h = unchecked(h * 31 + c);
+        return AgentPalette[(int)((uint)h % AgentPalette.Length)];
+    }
+    // Abhi chal rahe agent ka rang — glow isi se rangta hai.
+    public static Color GlowColor => AgentColor(Activity.Agent);
+
+    // Bharti par padhne layak text: halki bharti par gehra, gehri par Ivory.
+    public static Color OnFill(Color fill) =>
+        (0.299 * fill.R + 0.587 * fill.G + 0.114 * fill.B) / 255 > 0.6 ? Ink : Text;
 
     public const int RadiusCard = 12;
     public const int RadiusControl = 8;

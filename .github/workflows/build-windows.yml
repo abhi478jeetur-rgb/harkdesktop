@@ -36,7 +36,9 @@ jobs:
         if: always()
         with:
           name: selftest-report
-          path: selftest.json
+          path: |
+            selftest.json
+            panel-*.png
       - name: Zip banao
         shell: pwsh
         run: |
