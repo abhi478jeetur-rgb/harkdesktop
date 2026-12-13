@@ -354,6 +354,102 @@ public static class SelfTest
             return (stayed, $"focus bacha={stayed}, wapas laya={restored}, nayi window={(win != IntPtr.Zero)}");
         });
 
+        // ---------- v0.6 ----------
+        Check("v0.6 har agent ke apne ref: B ki screen A ke @e ko nahi badalti", () =>
+        {
+            WindowLeases.Reset();
+            var a = Cmd("screen", W(new JsonObject { ["_agent"] = "RefA" }));
+            var dabao = (a["lines"] as JsonArray)!.Select(n => n!.GetValue<string>()).First(l => l.Contains("Dabao")).Split(' ')[0];
+            Cmd("screen", new JsonObject { ["window"] = "HarkFront", ["_agent"] = "RefB" }); // B dusri window padhta hai
+            var before = 0; form.Invoke(() => before = form.Clicks);
+            Cmd("tap", W(new JsonObject { ["ref"] = dabao, ["_agent"] = "RefA" }));
+            Thread.Sleep(300);
+            var after = 0; form.Invoke(() => after = form.Clicks);
+            WindowLeases.Reset();
+            return (after == before + 1, $"A ka {dabao} B ki screen ke baad bhi sahi button: clicks {before}->{after}");
+        });
+
+        Check("v0.6 malik ek agent roke, baaki chalein", () =>
+        {
+            Agents.SetPaused("RokaHua", true);
+            string code = "";
+            try { Cmd("tap", W(new JsonObject { ["text"] = "Dabao", ["_agent"] = "RokaHua" })); }
+            catch (CommandError e) { code = e.Code; }
+            var b0 = 0; form.Invoke(() => b0 = form.Clicks);
+            Cmd("tap", W(new JsonObject { ["text"] = "Dabao", ["_agent"] = "ChaluAgent" }));
+            Thread.Sleep(300);
+            var b1 = 0; form.Invoke(() => b1 = form.Clicks);
+            Agents.SetPaused("RokaHua", false);
+            WindowLeases.Reset();
+            return (code == "AGENT_PAUSED" && b1 == b0 + 1, $"roka hua={code}, dusra chala={b1 == b0 + 1}");
+        });
+
+        Check("v0.6 apna panel/Pause agent nahi dabata", () =>
+        {
+            using var panel = new ActivityPanel(() => true, () => false, () => { });
+            panel.ShowAt(null);
+            Application.DoEvents();
+            lock (CommandHandler.OwnWindows) CommandHandler.OwnWindows.Add(panel.Handle);
+            try
+            {
+                Cmd("tap", new JsonObject { ["window"] = "HarkDesktop — Live", ["text"] = "Pause" });
+                return (false, "panel ka Pause dab gaya — galat");
+            }
+            catch (CommandError e) { return (e.Code is "GUARD_BLOCKED", e.Code); }
+            finally { lock (CommandHandler.OwnWindows) CommandHandler.OwnWindows.Remove(panel.Handle); }
+        });
+
+        Check("v0.6 bada jawab v2: gine tukde + har tukde ka sha256 (desktop tasveer)", () =>
+        {
+            var env = Cmd("screenshot", new JsonObject { ["desktop"] = true, ["max_width"] = 1600, ["_pieces"] = true });
+            if (env["_big"] == null) return (false, "lifafa nahi");
+            var id = env["_big"]!.GetValue<string>();
+            var chunks = env["chunks"]!.GetValue<int>();
+            var buf = new List<byte>();
+            for (var i = 0; i < chunks; i++)
+            {
+                var p = Cmd("piece", new JsonObject { ["id"] = id, ["seq"] = i });
+                var part = Convert.FromBase64String(p["b64"]!.GetValue<string>());
+                if (BigStore.Hex(System.Security.Cryptography.SHA256.HashData(part)) != p["sha256"]!.GetValue<string>()) return (false, $"tukda {i} sha galat");
+                buf.AddRange(part);
+            }
+            using var gz = new System.IO.Compression.GZipStream(new MemoryStream(buf.ToArray()), System.IO.Compression.CompressionMode.Decompress);
+            var shot = JsonNode.Parse(new StreamReader(gz).ReadToEnd())!.AsObject();
+            var img = Convert.FromBase64String(shot["base64"]!.GetValue<string>());
+            var ok = BigStore.Hex(System.Security.Cryptography.SHA256.HashData(img)) == shot["sha256"]!.GetValue<string>();
+            return (ok && shot["desktop"]!.GetValue<bool>(), $"desktop {shot["width"]}x{shot["height"]}, jpeg {img.Length} B, {chunks} tukde, sha mila={ok}");
+        });
+
+        Check("v0.6 focus: jaanch ke baad hi 'saamne aayi'", () =>
+        {
+            var r = Cmd("focus_window", new JsonObject { ["title"] = "HarkSelfTest", ["_agent"] = "FocusAgent" });
+            var fgOk = Native.GetForegroundWindow() == formHandle;
+            FocusGuard.Bring(front.Handle);
+            WindowLeases.Reset();
+            return (r["verified"]?.GetValue<bool>() == true && fgOk, $"verified={r["verified"]}, asal foreground sahi={fgOk}");
+        });
+
+        Check("v0.6 khidki sajana: barabar, malik ki khidki apni jagah, focus nahi chheena", () =>
+        {
+            var keepBefore = front.Bounds;
+            var r = Cmd("tile", new JsonObject { ["windows"] = new JsonArray("HarkSelfTest"), ["keep"] = "HarkFront" });
+            WindowLeases.Reset();
+            var keptOk = r["kept_unmoved"]!.GetValue<bool>();
+            var placed = (r["tiled"] as JsonArray)!.All(x => x!["ok"]!.GetValue<bool>());
+            return (keptOk && placed && r["focus_unchanged"]!.GetValue<bool>(), r.ToJsonString()[..Math.Min(220, r.ToJsonString().Length)]);
+        });
+
+        Check("v0.6 file path background me: focus na chhine (Explorer ke raaste nahi)", () =>
+        {
+            var before = Native.GetForegroundWindow();
+            if (before == IntPtr.Zero) throw new SkipException("foreground window nahi");
+            var f = Path.Combine(Path.GetTempPath(), "hark-selftest.txt");
+            File.WriteAllText(f, "namaste");
+            var lr = QuietLaunch.Launch(f);
+            foreach (var p in Process.GetProcessesByName("notepad")) { try { p.Kill(); } catch { } }
+            return (lr.StayedBack, $"method={lr.Method}, chheena={lr.Stolen} ({lr.StolenMs} ms), wapas={lr.Restored}, focus bacha={lr.StayedBack}");
+        });
+
         Check("update: version tulna", () =>
             (SelfUpdater.IsNewer(new Version(9, 0, 0), Program.Version) && !SelfUpdater.IsNewer(new Version(0, 0, 1), Program.Version), "ok"));
 
