@@ -250,9 +250,27 @@ public static class Guard
 }
 
 
-// Background click: asli cursor hilaye bina, window ko seedha sandesh
+// Malik ka asli input kab aaya (hook se; agent ka inject kiya input nahi
+// ginta). Foreground guard isi par chalta hai: malik haal me type/click kar
+// raha ho to agent focus/asli mouse-keyboard na chhue.
+public static class OwnerActivity
+{
+    private static long _lastTicks; // DateTime.UtcNow.Ticks, 0 = kabhi nahi dikha
+
+    public static void Note() =>
+        System.Threading.Interlocked.Exchange(ref _lastTicks, DateTime.UtcNow.Ticks);
+
+    // Kitni der se malik shaant hai (ms); -1 = is session me dikha hi nahi.
+    public static long IdleMs()
+    {
+        var t = System.Threading.Interlocked.Read(ref _lastTicks);
+        return t == 0 ? -1 : (long)(DateTime.UtcNow - new DateTime(t, DateTimeKind.Utc)).TotalMilliseconds;
+    }
+}
+
+// Background click/type: asli cursor hilaye bina, window ko seedha sandesh
 // (PostMessage). Saade Win32 app maante hain. Chromium/Electron (Chrome,
-// Edge, VS Code, Discord...) posted mouse ko andekha karte hain — unke
+// Edge, VS Code, Discord...) posted mouse/char ko andekha karte hain — unke
 // liye ye jaan-boojh kar mana karta hai, jhoothi safalta nahi.
 public static class BackgroundInput
 {
@@ -267,6 +285,8 @@ public static class BackgroundInput
 
     private const uint WmMouseMove = 0x0200, WmLButtonDown = 0x0201, WmLButtonUp = 0x0202;
     private const uint WmRButtonDown = 0x0204, WmRButtonUp = 0x0205;
+    private const uint WmChar = 0x0102, WmKeyDown = 0x0100, WmKeyUp = 0x0101;
+    private const int VkReturn = 0x0D, VkTab = 0x09;
 
     public static string ClassName(IntPtr hWnd)
     {
@@ -278,11 +298,9 @@ public static class BackgroundInput
     public static bool IsChromium(IntPtr hWnd) =>
         ClassName(hWnd).StartsWith("Chrome_", StringComparison.Ordinal);
 
-    // Screen coordinate par, sabse gehri child window ko.
-    public static (bool Ok, string Why) Click(IntPtr root, int screenX, int screenY, bool right)
+    // Screen coordinate par sabse gehri child window.
+    public static IntPtr DeepestChild(IntPtr root, int screenX, int screenY)
     {
-        if (IsChromium(root))
-            return (false, "Chromium/Electron window posted click nahi maanti");
         var target = root;
         for (var depth = 0; depth < 12; depth++)
         {
@@ -292,16 +310,78 @@ public static class BackgroundInput
             if (child == IntPtr.Zero || child == target) break;
             target = child;
         }
+        return target;
+    }
+
+    public static (bool Ok, string Why) Click(IntPtr root, int screenX, int screenY, bool right)
+    {
+        var r = ClickEx(root, screenX, screenY, right);
+        return (r.Ok, r.Why);
+    }
+
+    // Virtual click: child handle par WM_LBUTTONDOWN/UP. Asli cursor nahi
+    // hilta, focus nahi chhinta. Ok=true ka matlab sirf "sandesh gaya" hai —
+    // asar hua ya nahi, bulane wala screen padh kar jaanche (verified).
+    public static (bool Ok, string Why, string ChildClass) ClickEx(
+        IntPtr root, int screenX, int screenY, bool right)
+    {
+        if (IsChromium(root))
+            return (false, "Chromium/Electron window posted click nahi maanti", ClassName(root));
+        var target = DeepestChild(root, screenX, screenY);
         if (IsChromium(target))
-            return (false, "andar Chromium hissa hai — posted click nahi maanega");
+            return (false, "andar Chromium hissa hai — posted click nahi maanega", ClassName(target));
         var pt = new System.Drawing.Point(screenX, screenY);
         ScreenToClient(target, ref pt);
         var lp = (IntPtr)((pt.Y << 16) | (pt.X & 0xFFFF));
-        PostMessage(target, WmMouseMove, IntPtr.Zero, lp);
-        PostMessage(target, right ? WmRButtonDown : WmLButtonDown, (IntPtr)(right ? 2 : 1), lp);
+        var sent = PostMessage(target, WmMouseMove, IntPtr.Zero, lp);
+        sent &= PostMessage(target, right ? WmRButtonDown : WmLButtonDown, (IntPtr)(right ? 2 : 1), lp);
         Thread.Sleep(Random.Shared.Next(60, 130)); // insaan jitni der dabana
-        PostMessage(target, right ? WmRButtonUp : WmLButtonUp, IntPtr.Zero, lp);
-        return (true, "");
+        sent &= PostMessage(target, right ? WmRButtonUp : WmLButtonUp, IntPtr.Zero, lp);
+        return sent
+            ? (true, "", ClassName(target))
+            : (false, "PostMessage Windows ne nahi liya (window band/elevated?)", ClassName(target));
+    }
+
+    // Virtual type: editor child (ya diya gaya child) par WM_CHAR har akshar.
+    // Focus/cursor nahi chhinta. Posted ginti wapas; asar ki jaanch bulane
+    // wala padh kar kare — yahan jhoothi safalta nahi.
+    public static (bool Ok, string Why, string ChildClass, int Posted) TypeText(
+        IntPtr root, string text, IntPtr childHint = default)
+    {
+        if (IsChromium(root))
+            return (false, "Chromium/Electron window posted WM_CHAR nahi maanti", ClassName(root), 0);
+        var target = childHint != IntPtr.Zero ? childHint
+            : Native.EditorChildren(root).FirstOrDefault();
+        if (target == IntPtr.Zero) target = root;
+        if (IsChromium(target))
+            return (false, "andar Chromium hissa hai — posted WM_CHAR nahi maanega", ClassName(target), 0);
+        var posted = 0;
+        foreach (var ch in text)
+        {
+            bool sent;
+            if (ch == '\n' || ch == '\r')
+            {
+                sent = PostMessage(target, WmKeyDown, (IntPtr)VkReturn, (IntPtr)0x001C0001);
+                sent &= PostMessage(target, WmChar, (IntPtr)'\r', (IntPtr)0x001C0001);
+                sent &= PostMessage(target, WmKeyUp, (IntPtr)VkReturn, (IntPtr)(long)0xC01C0001);
+            }
+            else if (ch == '\t')
+            {
+                sent = PostMessage(target, WmKeyDown, (IntPtr)VkTab, (IntPtr)0x000F0001);
+                sent &= PostMessage(target, WmChar, (IntPtr)'\t', (IntPtr)0x000F0001);
+                sent &= PostMessage(target, WmKeyUp, (IntPtr)VkTab, (IntPtr)(long)0xC00F0001);
+            }
+            else
+            {
+                sent = PostMessage(target, WmChar, (IntPtr)ch, (IntPtr)1);
+            }
+            if (!sent) break;
+            posted++;
+            if (posted % 32 == 0) Thread.Sleep(5); // app ki kataar na bharo
+        }
+        return posted == text.Length
+            ? (true, "", ClassName(target), posted)
+            : (false, $"PostMessage beech me ruka ({posted}/{text.Length} akshar gaye)", ClassName(target), posted);
     }
 }
 
