@@ -1,0 +1,595 @@
+#!/usr/bin/env python3
+"""HarkDesktop helper — relay se Windows PC ko command bhejta hai.
+
+HarkPhone ka judwaan hai: relay wahi hai (ek hi relay phone aur PC dono
+sambhalta hai, har device ke saath kind: phone/desktop aata hai).
+
+Config env se:
+  HARKDESKTOP_RELAY   relay ka https URL, jaise https://harkphone-relay.<account>.workers.dev
+  HARKDESKTOP_TOKEN   relay ka ADMIN_TOKEN (wahi jo wrangler secret me diya tha)
+  Dono na hon to HARKPHONE_RELAY / HARKPHONE_TOKEN par gir jata hai,
+  taaki ek hi relay wala setup bina dohari config ke chale.
+
+Commands:
+  devices [--all]                  jude PC (sirf desktop; --all par phone bhi)
+  claim <code>                     PC par dikha 6-ank jodi-code pakka karo
+  unpair <pc>                      jodi todo
+  screen <pc>                      saamne wali window ka dhacha (@e12 ref wali lines)
+  tap <pc> @e12                    ref se click
+  tap <pc> --text "Save"           label se click
+  tap <pc> <x> <y>                 coordinate se click (aakhri raasta)
+  type <pc> [--ref @e3] [--append] <text...>
+  key <pc> ctrl+s                  key combo (enter, esc, alt+tab, ctrl+shift+t...)
+  scroll <pc> [up|down] [--ref @e3]
+  screenshot <pc> <outfile>        JPEG tasveer file me
+  open <pc> <app-naam...>          naam se app kholo (path do to path se)
+  ls <pc> [path]                   folder ki suchi
+  shell <pc> <command...> [--cmd] [--timeout ms]
+                                   PowerShell (default) ya cmd; PC par
+                                   shell toggle band ho to error aayega
+  wait <pc> --text "..." | --gone "..." | --window "..." [--timeout ms]
+  batch <pc> '<json steps>' | batch <pc> @steps.json
+  windows <pc>                     khuli windowon ki suchi
+  focus <pc> <title...> | focus <pc> --process <naam>
+  status <pc>                      PC ki haalat (window, shell toggle, aadi)
+  cmd <pc> <cmd> [json-args]       koi bhi desktop command seedha
+
+Screen jawab: {window, process, lines: ["@e12 [button] \\"Save\\" tap"],
+diff: {added, removed}, settled}. Har action ke jawab me settled flag +
+screen diff aata hai, isliye alag se screen maangne ka chakkkar nahi.
+Ref purani screen ka ho to error ke saath taaza screen/candidates aate
+hain — andha click kabhi nahi hota.
+
+Batch steps jaise:
+  [{"cmd":"open_app","args":{"name":"Notepad"}},
+   {"cmd":"wait_for","args":{"text":"Untitled","timeout_ms":10000}},
+   {"cmd":"type","args":{"text":"hello"}},
+   {"cmd":"key","args":{"keys":"ctrl+s"}}]
+Step par if_text / if_not_text (shart) aur on_error ("stop"|"continue")
+bhi de sakte ho.
+
+<pc> PC ka naam ya device_id, dono chalega.
+Sirf Python stdlib istemal hota hai.
+Exit code: 0 theek, 1 galti, 2 istemal/config ki galti,
+3 wait/batch ka ummeed wala natija nahi mila.
+"""
+
+import base64
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+
+USAGE = __doc__.strip()
+
+
+def fail(message, code=1):
+    print(f"galti: {message}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def config():
+    relay = (
+        os.environ.get("HARKDESKTOP_RELAY", "").strip()
+        or os.environ.get("HARKPHONE_RELAY", "").strip()
+    ).rstrip("/")
+    token = (
+        os.environ.get("HARKDESKTOP_TOKEN", "").strip()
+        or os.environ.get("HARKPHONE_TOKEN", "").strip()
+    )
+    if not relay:
+        fail(
+            "HARKDESKTOP_RELAY env set karo (relay ka https URL); "
+            "HARKPHONE_RELAY bhi chalega",
+            2,
+        )
+    if not token:
+        fail(
+            "HARKDESKTOP_TOKEN env set karo (relay ka ADMIN_TOKEN); "
+            "HARKPHONE_TOKEN bhi chalega",
+            2,
+        )
+    if relay.startswith("http://") and not (
+        relay.startswith("http://localhost") or relay.startswith("http://127.0.0.1")
+    ):
+        print(
+            "chetaavni: relay http par hai, token khule me jayega — https istemal karo",
+            file=sys.stderr,
+        )
+    return relay, token
+
+
+def request(method, path, body=None, timeout_s=45):
+    relay, token = config()
+    data = None
+    headers = {"Authorization": f"Bearer {token}", "User-Agent": "HarkDesktopHelper/1.0"}
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(relay + path, data=data, headers=headers, method=method)
+    try:
+        # Relay command ka jawab timeout_ms tak rokta hai, isliye thoda zyada.
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+            return resp.status, _parse_json(raw, resp.status)
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", "replace")
+        return e.code, _parse_json(raw, e.code, fallback_error=e.reason)
+    except urllib.error.URLError as e:
+        fail(f"relay tak nahi pahunche ({relay}): {e.reason}")
+    except TimeoutError:
+        fail("relay ne samay par jawab nahi diya")
+
+
+def _parse_json(raw, status, fallback_error=None):
+    try:
+        data = json.loads(raw) if raw.strip() else {}
+    except json.JSONDecodeError:
+        data = {"ok": False, "error": raw.strip() or fallback_error or f"HTTP {status}"}
+    return data if isinstance(data, dict) else {"ok": True, "result": data}
+
+
+def ensure_ok(status, data):
+    if not data.get("ok"):
+        message = data.get("error") or f"relay ne HTTP {status} diya"
+        # PC ke error ke saath taaza screen/candidates aaye hon to woh bhi dikhao.
+        if isinstance(data.get("result"), (dict, list)):
+            print(
+                json.dumps(data["result"], ensure_ascii=False, indent=2),
+                file=sys.stderr,
+            )
+        hint = ""
+        text = str(message).lower()
+        if "shell" in text and ("band" in text or "disabled" in text or "off" in text):
+            hint = (
+                "\nPC par shell toggle band hai — user khud tray app se chalu kare, "
+                "tabhi shell chalega."
+            )
+        fail(f"{message} (HTTP {status}){hint}")
+    return data
+
+
+def print_json(value):
+    print(json.dumps(value, ensure_ascii=False, indent=2))
+
+
+def send_command(device, cmd, args, timeout_ms=None):
+    body = {"device": device, "cmd": cmd, "args": args}
+    timeout_s = 45
+    if timeout_ms:
+        body["timeout_ms"] = int(timeout_ms)
+        timeout_s = int(timeout_ms) / 1000 + 15
+    status, data = request("POST", "/command", body, timeout_s=timeout_s)
+    ensure_ok(status, data)
+    return data.get("result")
+
+
+def need(args, count, usage):
+    if len(args) < count:
+        fail(f"istemal: harkdesktop.py {usage}", 2)
+
+
+def parse_timeout(value, flag="--timeout"):
+    try:
+        timeout_ms = int(value)
+    except (TypeError, ValueError):
+        fail(f"{flag} ke baad ms me ank chahiye, mila: {value!r}", 2)
+    if timeout_ms <= 0:
+        fail(f"{flag} 0 se bada hona chahiye", 2)
+    return timeout_ms
+
+
+# ---------------------------------------------------------------------------
+# Jodi / suchi
+# ---------------------------------------------------------------------------
+
+def cmd_devices(args):
+    show_all = "--all" in args
+    unknown = [a for a in args if a != "--all"]
+    if unknown:
+        fail(f"devices ka anjaan hissa: {' '.join(unknown)}", 2)
+    status, data = request("GET", "/devices")
+    ensure_ok(status, data)
+    devices = data.get("devices", [])
+    shown = [d for d in devices if show_all or d.get("kind") == "desktop"]
+    hidden = len(devices) - len(shown)
+    if not shown:
+        print("koi paired PC nahi hai" if not show_all else "koi paired device nahi hai")
+    for d in shown:
+        state = "ONLINE " if d.get("online") else "offline"
+        kind = f"  kind={d.get('kind')}" if show_all else ""
+        os_text = d.get("os") or "-"
+        print(
+            f"{state}  {d.get('name')}  id={d.get('device_id')}{kind}  "
+            f"os={os_text}  aakhri baar={d.get('last_seen') or '-'}"
+        )
+    if hidden:
+        print(f"({hidden} phone chhupaye hain — sab dekhne ke liye devices --all)")
+    for p in data.get("pending", []):
+        # Pending me kind na ho to dikha do: jodi ke intezaar wala PC chhupna
+        # nahi chahiye.
+        if not show_all and p.get("kind") not in (None, "desktop"):
+            continue
+        print(
+            f"PENDING  {p.get('name')}  id={p.get('device_id')}  "
+            f"kind={p.get('kind') or '?'}  "
+            f"code {p.get('expires_at')} tak valid hai"
+        )
+
+
+def cmd_claim(args):
+    need(args, 1, "claim <code>")
+    code = args[0].strip()
+    if len(code) != 6 or not code.isdigit():
+        fail("code 6 ank ka hona chahiye", 2)
+    status, data = request("POST", "/pair/claim", {"code": code})
+    ensure_ok(status, data)
+    kind = data.get("kind")
+    kind_text = f", kind={kind}" if kind else ""
+    print(f"jud gaya: {data.get('name')} (id={data.get('device_id')}{kind_text})")
+    if kind and kind != "desktop":
+        print(
+            "chetaavni: ye desktop nahi hai — phone ke liye harkphone.py istemal karo",
+            file=sys.stderr,
+        )
+
+
+def cmd_unpair(args):
+    need(args, 1, "unpair <pc>")
+    status, data = request("POST", "/unpair", {"device": args[0]})
+    ensure_ok(status, data)
+    print(f"jodi tod di: {data.get('name')} (id={data.get('device_id')})")
+
+
+# ---------------------------------------------------------------------------
+# Screen / click / type / key / scroll
+# ---------------------------------------------------------------------------
+
+def cmd_screen(args):
+    need(args, 1, "screen <pc>")
+    print_json(send_command(args[0], "screen", {}))
+
+
+def cmd_tap(args):
+    need(args, 2, 'tap <pc> @e12 | tap <pc> --text "Save" | tap <pc> <x> <y>')
+    device, rest = args[0], args[1:]
+    if rest[0] == "--text":
+        need(rest, 2, 'tap <pc> --text "Save"')
+        print_json(send_command(device, "tap", {"text": " ".join(rest[1:])}))
+        return
+    if rest[0].startswith("@") or (rest[0].startswith("e") and rest[0][1:].isdigit()):
+        ref = rest[0] if rest[0].startswith("@") else "@" + rest[0]
+        print_json(send_command(device, "tap", {"ref": ref}))
+        return
+    need(args, 3, "tap <pc> <x> <y>")
+    try:
+        x, y = int(rest[0]), int(rest[1])
+    except ValueError:
+        fail("tap ke liye @e12 jaisa ref, --text, ya x y ank chahiye", 2)
+    print_json(send_command(device, "tap", {"x": x, "y": y}))
+
+
+def cmd_type(args):
+    need(args, 2, "type <pc> [--ref @e3] [--append] <text...>")
+    device, rest = args[0], list(args[1:])
+    type_args = {}
+    while rest:
+        if rest[0] == "--ref":
+            need(rest, 2, "type <pc> --ref @e3 <text...>")
+            ref = rest[1]
+            type_args["ref"] = ref if ref.startswith("@") else "@" + ref
+            rest = rest[2:]
+        elif rest[0] == "--append":
+            type_args["append"] = True
+            rest = rest[1:]
+        elif rest[0] == "--":
+            rest = rest[1:]
+            break
+        else:
+            break
+    if not rest:
+        fail("type ke liye text chahiye", 2)
+    type_args["text"] = " ".join(rest)
+    print_json(send_command(device, "type", type_args))
+
+
+def cmd_key(args):
+    need(args, 2, "key <pc> ctrl+s")
+    keys = " ".join(args[1:]).strip()
+    if not keys:
+        fail("key ke liye combo chahiye, jaise enter ya ctrl+s", 2)
+    print_json(send_command(args[0], "key", {"keys": keys}))
+
+
+def cmd_scroll(args):
+    need(args, 1, "scroll <pc> [up|down] [--ref @e3]")
+    device, rest = args[0], list(args[1:])
+    scroll_args = {"direction": "down"}
+    while rest:
+        if rest[0] == "--ref":
+            need(rest, 2, "scroll <pc> [up|down] --ref @e3")
+            ref = rest[1]
+            scroll_args["ref"] = ref if ref.startswith("@") else "@" + ref
+            rest = rest[2:]
+        elif rest[0] in ("up", "down", "left", "right"):
+            scroll_args["direction"] = rest[0]
+            rest = rest[1:]
+        else:
+            fail(f"scroll ka anjaan hissa: {rest[0]} (up|down chahiye)", 2)
+    print_json(send_command(device, "scroll", scroll_args))
+
+
+def cmd_screenshot(args):
+    need(args, 2, "screenshot <pc> <outfile>")
+    result = send_command(args[0], "screenshot", {}, timeout_ms=30000)
+    encoded = None
+    if isinstance(result, dict):
+        for key in ("base64", "image_base64", "screenshot_base64", "data"):
+            if isinstance(result.get(key), str):
+                encoded = result[key]
+                break
+    elif isinstance(result, str):
+        encoded = result
+    if not encoded:
+        fail(f"PC ke jawab me screenshot base64 nahi mila: {result!r}")
+    if encoded.startswith("data:") and "," in encoded:
+        encoded = encoded.split(",", 1)[1]
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+    except (ValueError, base64.binascii.Error) as e:
+        fail(f"screenshot base64 theek nahi hai: {e}")
+    outfile = args[1]
+    parent = os.path.dirname(os.path.abspath(outfile))
+    os.makedirs(parent, exist_ok=True)
+    with open(outfile, "wb") as f:
+        f.write(raw)
+    print(f"screenshot likh diya: {outfile} ({len(raw)} bytes)")
+    if isinstance(result, dict) and result.get("format"):
+        print(
+            f"format={result['format']} tasveer={result.get('width')}x"
+            f"{result.get('height')}"
+        )
+        ext = os.path.splitext(outfile)[1].lower().lstrip(".")
+        fmt = str(result["format"]).lower()
+        if ext and ext != fmt and not (ext == "jpg" and fmt == "jpeg"):
+            print(
+                f"chetaavni: file ka extension .{ext} hai par tasveer {fmt} hai",
+                file=sys.stderr,
+            )
+
+
+# ---------------------------------------------------------------------------
+# App / file / shell / window
+# ---------------------------------------------------------------------------
+
+def cmd_open(args):
+    need(args, 2, "open <pc> <app-naam...> | open <pc> --path <path>")
+    device, rest = args[0], list(args[1:])
+    if rest[0] == "--path":
+        need(rest, 2, "open <pc> --path <path>")
+        open_args = {"path": " ".join(rest[1:])}
+    else:
+        target = " ".join(rest)
+        # Path jaisa dikhe (drive, slash, .exe) to path se kholo, warna naam se.
+        if "\\" in target or "/" in target or target.lower().endswith(".exe"):
+            open_args = {"path": target}
+        else:
+            open_args = {"name": target}
+    print_json(send_command(device, "open_app", open_args, timeout_ms=30000))
+
+
+def cmd_ls(args):
+    need(args, 1, "ls <pc> [path]")
+    ls_args = {"path": " ".join(args[1:])} if len(args) > 1 else {}
+    print_json(send_command(args[0], "list_files", ls_args))
+
+
+def cmd_shell(args):
+    need(args, 2, "shell <pc> <command...> [--cmd] [--timeout ms]")
+    device, rest = args[0], list(args[1:])
+    shell_name = "powershell"
+    timeout_ms = 30000
+    # --cmd / --timeout aage ya peeche, dono jagah chalenge; beech wala
+    # hissa command hai, use chhedo mat (command ke apne flag ho sakte hain).
+    while rest and rest[0] in ("--cmd", "--powershell") or (
+        rest and (rest[0] == "--timeout" or rest[0].startswith("--timeout="))
+    ):
+        if rest[0] == "--cmd":
+            shell_name = "cmd"
+            rest = rest[1:]
+        elif rest[0] == "--powershell":
+            shell_name = "powershell"
+            rest = rest[1:]
+        elif rest[0] == "--timeout":
+            need(rest, 2, "shell <pc> --timeout <ms> <command...>")
+            timeout_ms = parse_timeout(rest[1])
+            rest = rest[2:]
+        else:
+            timeout_ms = parse_timeout(rest[0].split("=", 1)[1])
+            rest = rest[1:]
+    while rest:
+        if rest[-1] == "--cmd":
+            shell_name = "cmd"
+            rest = rest[:-1]
+        elif rest[-1] == "--powershell":
+            shell_name = "powershell"
+            rest = rest[:-1]
+        elif len(rest) >= 2 and rest[-2] == "--timeout":
+            timeout_ms = parse_timeout(rest[-1])
+            rest = rest[:-2]
+        elif rest[-1].startswith("--timeout="):
+            timeout_ms = parse_timeout(rest[-1].split("=", 1)[1])
+            rest = rest[:-1]
+        else:
+            break
+    if not rest:
+        fail("shell ke liye command chahiye", 2)
+    shell_args = {
+        "command": " ".join(rest),
+        "shell": shell_name,
+        "timeout_ms": timeout_ms,
+    }
+    # Relay ko command se zyada samay do, warna jawab aane se pehle katega.
+    print_json(
+        send_command(device, "shell", shell_args, timeout_ms=timeout_ms + 10000)
+    )
+
+
+def cmd_windows(args):
+    need(args, 1, "windows <pc>")
+    print_json(send_command(args[0], "windows", {}))
+
+
+def cmd_focus(args):
+    need(args, 2, "focus <pc> <title...> | focus <pc> --process <naam>")
+    device, rest = args[0], list(args[1:])
+    if rest[0] == "--process":
+        need(rest, 2, "focus <pc> --process <naam>")
+        focus_args = {"process": " ".join(rest[1:])}
+    else:
+        focus_args = {"title": " ".join(rest)}
+    print_json(send_command(device, "focus_window", focus_args))
+
+
+def cmd_status(args):
+    need(args, 1, "status <pc>")
+    print_json(send_command(args[0], "status", {}))
+
+
+# ---------------------------------------------------------------------------
+# Wait / batch / seedha cmd
+# ---------------------------------------------------------------------------
+
+def cmd_wait(args):
+    need(
+        args,
+        3,
+        'wait <pc> --text "..." | --gone "..." | --window "..." [--timeout ms]',
+    )
+    device, rest = args[0], list(args[1:])
+    wait_args = {}
+    timeout_ms = 15000
+    i = 0
+    while i < len(rest):
+        flag = rest[i]
+        if flag in ("--text", "--gone", "--window", "--timeout") and i + 1 < len(rest):
+            value = rest[i + 1]
+            if flag == "--text":
+                wait_args["text"] = value
+            elif flag == "--gone":
+                wait_args["text_gone"] = value
+            elif flag == "--window":
+                wait_args["window"] = value
+            else:
+                timeout_ms = parse_timeout(value)
+            i += 2
+        else:
+            fail(f"wait ka anjaan hissa: {flag}", 2)
+    if not any(k in wait_args for k in ("text", "text_gone", "window")):
+        fail("wait ke liye --text, --gone ya --window chahiye", 2)
+    wait_args["timeout_ms"] = timeout_ms
+    result = send_command(
+        device, "wait_for", wait_args, timeout_ms=timeout_ms + 10000
+    )
+    print_json(result)
+    if isinstance(result, dict) and not result.get("matched"):
+        raise SystemExit(3)
+
+
+def cmd_batch(args):
+    need(args, 2, "batch <pc> '<json steps>' | batch <pc> @steps.json")
+    raw = args[1]
+    if raw.startswith("@"):
+        try:
+            with open(raw[1:], encoding="utf-8") as f:
+                raw = f.read()
+        except OSError as e:
+            fail(f"batch file padhi nahi gayi ({raw[1:]}): {e}", 2)
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as e:
+        fail(f"batch steps JSON theek nahi hai: {e}", 2)
+    steps = parsed.get("steps") if isinstance(parsed, dict) else parsed
+    if not isinstance(steps, list) or not steps:
+        fail("batch steps ek khali-na-hone wali suchi honi chahiye", 2)
+    for index, step in enumerate(steps):
+        if not isinstance(step, dict) or not step.get("cmd"):
+            fail(f"batch step {index} me cmd nahi hai: {step!r}", 2)
+    # Relay timeout steps ke hisaab se: har step ka apna timeout_ms (wait_for,
+    # shell aadi) + settle ka samay. Relay ki seema ke andar rakho.
+    budget_ms = 5000
+    for step in steps:
+        step_args = step.get("args", {}) if isinstance(step, dict) else {}
+        if not isinstance(step_args, dict):
+            step_args = {}
+        try:
+            step_timeout = int(step_args.get("timeout_ms", 0) or 0)
+        except (TypeError, ValueError):
+            step_timeout = 0
+        budget_ms += step_timeout + 6000
+    result = send_command(
+        args[0], "batch", {"steps": steps}, timeout_ms=min(budget_ms, 110000)
+    )
+    print_json(result)
+    if isinstance(result, dict) and result.get("ok") is False:
+        raise SystemExit(3)
+
+
+def cmd_cmd(args):
+    need(args, 2, "cmd <pc> <cmd> [json-args]")
+    cmd_args = {}
+    if len(args) >= 3:
+        try:
+            cmd_args = json.loads(args[2])
+        except json.JSONDecodeError as e:
+            fail(f"json-args theek nahi hai: {e}", 2)
+        if not isinstance(cmd_args, dict):
+            fail("json-args ek object hona chahiye, jaise '{\"text\":\"Save\"}'", 2)
+    # Args me timeout_ms ho (wait_for/shell) to relay ko usse zyada samay do.
+    timeout_ms = None
+    if isinstance(cmd_args.get("timeout_ms"), (int, float)):
+        timeout_ms = int(cmd_args["timeout_ms"]) + 10000
+    print_json(send_command(args[0], args[1], cmd_args, timeout_ms=timeout_ms))
+
+
+COMMANDS = {
+    "devices": cmd_devices,
+    "claim": cmd_claim,
+    "unpair": cmd_unpair,
+    "screen": cmd_screen,
+    "tap": cmd_tap,
+    "type": cmd_type,
+    "key": cmd_key,
+    "scroll": cmd_scroll,
+    "screenshot": cmd_screenshot,
+    "open": cmd_open,
+    "ls": cmd_ls,
+    "shell": cmd_shell,
+    "wait": cmd_wait,
+    "batch": cmd_batch,
+    "windows": cmd_windows,
+    "focus": cmd_focus,
+    "status": cmd_status,
+    "cmd": cmd_cmd,
+}
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(USAGE)
+        return 0 if argv else 2
+    handler = COMMANDS.get(argv[0])
+    if handler is None:
+        print(f"galti: anjaan command: {argv[0]}", file=sys.stderr)
+        print(
+            "commands: " + ", ".join(sorted(COMMANDS)) + "  (madad: --help)",
+            file=sys.stderr,
+        )
+        return 2
+    handler(argv[1:])
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
