@@ -302,10 +302,22 @@ public sealed class CommandHandler
             var cy = (int)(rect.Top + rect.Height / 2);
             Glide(cx, cy, (int)Math.Max(8, Math.Min(rect.Width, rect.Height)));
             // Pattern pehle: cursor/focus chhine bina kaam ho jata hai.
+            var fgBefore = Native.GetForegroundWindow();
             if (!right && TryPattern(el))
             {
                 _onMarker(cx, cy, false);
-                return AfterAction($"tap ho gaya: {name} (pattern, cursor nahi hila)", snap.Handle);
+                // Kuch app pattern par bhi saamne aa jate hain — background kaam me
+                // malik ki window wapas, aur jawab me saaf likha ho.
+                var restored = true;
+                if (background && Native.GetForegroundWindow() != fgBefore)
+                {
+                    Thread.Sleep(60);
+                    restored = FocusGuard.Restore(fgBefore);
+                    Log.Write($"pattern ne focus chheena, wapas: {restored}");
+                }
+                var res = AfterAction($"tap ho gaya: {name} (pattern, cursor nahi hila)", snap.Handle);
+                if (background) res["focus_kept"] = restored;
+                return res;
             }
             return PointerClick(snap, background, cx, cy, right, $"\"{name}\" par click", args);
         }
@@ -382,7 +394,10 @@ public sealed class CommandHandler
                 if (value != null && !value.IsReadOnly.ValueOrDefault)
                 {
                     var current = append ? value.Value.ValueOrDefault ?? "" : "";
+                    var fgBefore = Native.GetForegroundWindow();
                     value.SetValue(current + text);
+                    if (background && Native.GetForegroundWindow() != fgBefore)
+                        FocusGuard.Restore(fgBefore);
                     if (!background) MarkType(el);
                     return AfterAction("type ho gaya (value set)", snap.Handle);
                 }

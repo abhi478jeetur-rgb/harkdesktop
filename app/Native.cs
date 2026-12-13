@@ -305,3 +305,39 @@ public static class QuietLaunch
         return (stayed, restored, fresh);
     }
 }
+
+// Kuch app pattern (Invoke) par bhi khud ko saamne le aate hain. Tab malik
+// ki pichli window wapas: foreground thread se input jod kar (AttachThreadInput)
+// SetForegroundWindow — Windows ka maana hua tareeka, koi nakli keypress nahi.
+public static class FocusGuard
+{
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, IntPtr pid);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool attach);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    private static extern uint GetCurrentThreadId();
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool BringWindowToTop(IntPtr hWnd);
+
+    public static bool Restore(IntPtr previous)
+    {
+        if (previous == IntPtr.Zero) return false;
+        var now = Native.GetForegroundWindow();
+        if (now == previous) return true;
+        var me = GetCurrentThreadId();
+        var fgThread = GetWindowThreadProcessId(now, IntPtr.Zero);
+        var attached = fgThread != 0 && fgThread != me && AttachThreadInput(me, fgThread, true);
+        try
+        {
+            BringWindowToTop(previous);
+            Native.SetForegroundWindow(previous);
+        }
+        finally
+        {
+            if (attached) AttachThreadInput(me, fgThread, false);
+        }
+        Thread.Sleep(80);
+        return Native.GetForegroundWindow() == previous;
+    }
+}
