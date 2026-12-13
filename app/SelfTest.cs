@@ -363,6 +363,19 @@ public static class SelfTest
                 $"panel h={h} (seema {ActivityPanel.DefaultH}), saamagri={content}, scroll={panel.ScrollY}");
         });
 
+        Check("v0.6.5 malik agent wali khidki me bandi: Stop dabaye bina click/type roke", () =>
+        {
+            Cmd("plan", new JsonObject { ["_agent"] = "GuardAgent", ["doing"] = "guard parakh" });
+            Agents.SetTarget("GuardAgent", 424242, "GuardWindow");
+            var blocked = AgentGuard.BlockedAgent((IntPtr)424242);
+            Agents.SetPaused("GuardAgent", true);
+            var afterStop = AgentGuard.BlockedAgent((IntPtr)424242);
+            Agents.SetPaused("GuardAgent", false);
+            Agents.SetTarget("GuardAgent", 0, "");
+            return (blocked == "GuardAgent" && afterStop == null,
+                $"kaam par roka={blocked}, Stop ke baad khula={afterStop == null}");
+        });
+
         Check("floating Pause button dikhta hai", () =>
         {
             using var fb = new FloatingButton(() => { }, _ => { }, new ContextMenuStrip());
