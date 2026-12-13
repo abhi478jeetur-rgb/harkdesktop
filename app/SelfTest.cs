@@ -255,7 +255,10 @@ public static class SelfTest
         Check("bada jawab: chhote tukdon me, gzip + sha256 milta hai", () =>
         {
             var direct = Cmd("screen", W(new JsonObject())).ToJsonString();
-            var env = Cmd("screen", W(new JsonObject { ["_pieces"] = true }));
+            BigStore.InlineLimit = 200; // test window ka jawab chhota hai; asal seema 900 B
+            JsonObject env;
+            try { env = Cmd("screen", W(new JsonObject { ["_pieces"] = true })); }
+            finally { BigStore.InlineLimit = 900; }
             if (env["_big"] == null) return (false, "lifafa nahi aaya: " + env.ToJsonString()[..Math.Min(200, env.ToJsonString().Length)]);
             var total = env["bytes"]!.GetValue<int>();
             var buf = new List<byte>();

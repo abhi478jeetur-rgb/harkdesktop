@@ -95,7 +95,7 @@ public static class Outcomes
 // ---------------------------------------------------------------------------
 public static class BigStore
 {
-    public const int InlineLimit = 900;
+    public static int InlineLimit = 900; // selftest chhota karke parakhta hai
     private static readonly object Gate = new();
     private static readonly Dictionary<string, (byte[] Data, DateTime At)> Items = new();
 
