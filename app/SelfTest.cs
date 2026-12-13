@@ -230,13 +230,13 @@ public static class SelfTest
             return (ghost.Visible && Math.Abs(ghost.Position.X - 400) <= 1, $"pos={ghost.Position}, visible={ghost.Visible}");
         });
 
-        Check("window ke chaaron taraf neeli roshni", () =>
+        Check("window ke kinare agent ke rang ki line, bahar roshni nahi", () =>
         {
             using var glow = new WindowGlow();
-            var ok = glow.Track(formHandle, "Hark kaam kar raha hai");
+            var ok = glow.Track(formHandle, "Hark kaam kar raha hai", Theme.AgentColor("selftest"));
             for (var i = 0; i < 6; i++) { Application.DoEvents(); Thread.Sleep(70); }
             var fr = Rectangle.Empty; form.Invoke(() => fr = form.Bounds);
-            var encloses = glow.Bounds.Left <= fr.Left && glow.Bounds.Right >= fr.Right - 2;
+            var encloses = glow.Bounds.Left >= fr.Left - 4 && glow.Bounds.Right <= fr.Right + 4 && glow.Bounds.Width >= fr.Width - 2;
             var r = (ok && glow.Visible && encloses, $"track={ok}, visible={glow.Visible}, glow={glow.Bounds}, window={fr}");
             glow.Stop();
             return r;
@@ -388,6 +388,27 @@ public static class SelfTest
             Agents.SetPaused("RokaHua", false);
             WindowLeases.Reset();
             return (code == "AGENT_PAUSED" && b1 == b0 + 1, $"roka hua={code}, dusra chala={b1 == b0 + 1}");
+        });
+
+        Check("v0.6.3 notify: khabar jaati hai, galat url rukta hai", () =>
+        {
+            var r = Cmd("notify", new JsonObject { ["title"] = "HarkDesktop", ["text"] = "selftest khabar", ["url"] = "https://example.com" });
+            var code = "";
+            try { Cmd("notify", new JsonObject { ["text"] = "x", ["url"] = "file:///c:/windows" }); }
+            catch (CommandError e) { code = e.Code; }
+            return (r["notified"]?.GetValue<bool>() == true && code == "bad_args", $"notified={r["notified"]}, galat-url={code}");
+        });
+
+        Check("v0.6.3 gol Stop button khidki par dikhta hai", () =>
+        {
+            using var stop = new StopButton("selftest");
+            Rectangle fr = Rectangle.Empty; form.Invoke(() => fr = form.Bounds);
+            stop.Place(fr, paused: false);
+            for (var i = 0; i < 4; i++) { Application.DoEvents(); Thread.Sleep(50); }
+            var inside = fr.Contains(stop.Bounds.Location) || stop.Bounds.IntersectsWith(fr);
+            var r = (stop.Visible && inside, $"visible={stop.Visible}, stop={stop.Bounds}, window={fr}");
+            stop.HideButton();
+            return r;
         });
 
         Check("v0.6 apna panel/Pause agent nahi dabata", () =>
