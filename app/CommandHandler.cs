@@ -93,6 +93,9 @@ public sealed class CommandHandler : ICommandExecutor
 
     private JsonNode ExecuteCore(string cmd, JsonObject args, string agent)
     {
+        // Raasta har command par likho — status/board/plan par bhi, warna
+        // seedhe raaste se aaya status board par relay jaisa dikhta tha.
+        if (args["_route"]?.GetValue<string>() is { } earlyRoute) Agents.SetRoute(agent, earlyRoute);
         if (cmd == "status") return Status(agent);
         if (cmd is "board" or "agents")
         {
