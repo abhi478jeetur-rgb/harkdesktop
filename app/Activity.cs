@@ -395,8 +395,11 @@ public sealed class ActivityPanel : Form
             var sub = paused ? "Pause chalu" : working ? "kaam chal raha hai" : "taiyaar";
             using var small = new Font("Segoe UI", 8.5f);
             var titleW = TextRenderer.MeasureText("Hark Live", title).Width;
-            TextRenderer.DrawText(g, "· " + sub, small, new Point(Pad + 26 + titleW, y + 2),
-                paused ? Theme.Danger : working ? Theme.AccentBright : Theme.Muted);
+            var subLeft = Pad + 26 + titleW;
+            var subRight = W - Pad - 20 - 22 - 22 - 24 - 68 - 4; // Pause pill se pehle ruk jao
+            TextRenderer.DrawText(g, "· " + sub, small, new Rectangle(subLeft, y + 2, Math.Max(0, subRight - subLeft), 18),
+                paused ? Theme.Danger : working ? Theme.AccentBright : Theme.Muted,
+                TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
 
             // Daayen se: × band (background chalta rahe), □ chhota/bada, – minimize, ⚙ settings, Pause.
             _closeRect = new Rectangle(W - Pad - 20, y, 20, 20);
