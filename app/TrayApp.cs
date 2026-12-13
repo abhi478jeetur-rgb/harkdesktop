@@ -13,8 +13,9 @@ public sealed class TrayApp : ApplicationContext
     private readonly Config _cfg;
     private readonly NotifyIcon _icon;
     private readonly MainForm _form;
-    private readonly GlowForm _glow = new();
-    private readonly WindowGlow _winGlow = new();
+    private readonly Dictionary<string, WindowGlow> _glows = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, StopButton> _stops = new(StringComparer.OrdinalIgnoreCase);
+    private string? _toastUrl;
     private readonly Dictionary<string, GhostCursor> _ghosts = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, AgentBadge> _badges = new(StringComparer.OrdinalIgnoreCase);
     private readonly CursorHint _hint = new();
@@ -101,14 +102,27 @@ public sealed class TrayApp : ApplicationContext
         handler.OnNotify = (text, bad) => _ui.Post(_ =>
             _icon.ShowBalloonTip(5000, bad ? "HarkDesktop — agent atka" : "HarkDesktop", text,
                 bad ? ToolTipIcon.Warning : ToolTipIcon.Info), null);
+        // Agent ki khabar (notify command): Windows notification, click par URL.
+        handler.OnToast = (title, text, url) => _ui.Post(_ =>
+        {
+            _toastUrl = url;
+            _icon.ShowBalloonTip(8000, title, text, ToolTipIcon.Info);
+        }, null);
+        _icon.BalloonTipClicked += (_, _) =>
+        {
+            if (_toastUrl is { Length: > 0 } u)
+            {
+                _toastUrl = null;
+                try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(u) { UseShellExecute = true }); }
+                catch (Exception e) { Log.Write($"notification URL nahi khula: {e.Message}"); }
+            }
+        };
         _ = CheckUpdateQuiet();
-        // Malik ka haath sabse upar: agent ki khidki par malik ka asli click = us agent ki Pause.
-        _takeover = new TakeoverHook(agent => _ui.Post(_ =>
-            _icon.ShowBalloonTip(4000, "HarkDesktop — control aapka",
-                $"\"{agent}\" ruk gaya (aapne uski khidki par click kiya). Panel ya khidki ke upar \"Chalao\" se wapas.",
-                ToolTipIcon.Info), null));
+        // Malik click kare/tab hilaaye to agent nahi rukta — rukna sirf gol
+        // Stop button se. Hook sirf malik ke input ka samay likhta hai.
+        _takeover = new TakeoverHook(_ => { });
         _fsPill = new FullscreenPill(TogglePause);
-        Own(_panel); Own(_floating); Own(_hint); Own(_fsPill); Own(_glow); Own(_winGlow);
+        Own(_panel); Own(_floating); Own(_hint); Own(_fsPill);
         _agentTimer.Tick += (_, _) => UpdateAgentOverlays();
         _agentTimer.Start();
         _relay = new RelayClient(cfg, handler, OnState);
@@ -160,10 +174,27 @@ public sealed class TrayApp : ApplicationContext
                     Own(badge);
                 }
                 badge.Place(r, a.Paused, a.Doing);
+                if (!_glows.TryGetValue(a.Name, out var glow))
+                {
+                    _glows[a.Name] = glow = new WindowGlow();
+                    Own(glow);
+                }
+                if (!_stops.TryGetValue(a.Name, out var stop))
+                {
+                    _stops[a.Name] = stop = new StopButton(a.Name);
+                    Own(stop);
+                }
+                if (a.Paused) glow.Stop();
+                else glow.Track(h, $"{a.Name} kaam kar raha hai", Theme.AgentColor(a.Name));
+                stop.Place(r, a.Paused);
                 seen.Add(a.Name);
             }
             foreach (var (name, badge) in _badges)
                 if (!seen.Contains(name) && badge.Visible) badge.Hide();
+            foreach (var (name, glow) in _glows)
+                if (!seen.Contains(name)) glow.Stop();
+            foreach (var (name, stop) in _stops)
+                if (!seen.Contains(name)) stop.HideButton();
 
             var cur = Cursor.Position;
             var top = GetAncestor(WindowFromPoint(cur), 2);
@@ -355,8 +386,7 @@ public sealed class TrayApp : ApplicationContext
                 _tailTimer?.Stop();
                 if (_activeCount == 0)
                 {
-                    _glow.HideGlow();
-                    _winGlow.Stop();
+                    foreach (var glow in _glows.Values) glow.Stop();
                     RefreshVisuals();
                 }
             };
@@ -365,19 +395,19 @@ public sealed class TrayApp : ApplicationContext
         }, null);
     }
 
-    // Kaam ek window par ho to sirf usi ke kinare roshni; warna poori screen.
+    // Kinara sirf kaam wali khidki par, us agent ke rang me — poori screen
+    // par kabhi nahi. Asli jagah UpdateAgentOverlays har agent ke liye
+    // pakki karta hai; ye turant wala rasta hai command shuru hote hi.
     private void UpdateGlow()
     {
-        var label = Activity.TargetKind == "browser"
-            ? "Hark browser me kaam kar raha hai"
-            : "Hark kaam kar raha hai";
-        if (_winGlow.Track(Activity.TargetHandle, label))
-            _glow.HideGlow();
-        else
+        var agent = Activity.Agent;
+        if (agent.Length == 0 || Activity.TargetHandle == IntPtr.Zero) return;
+        if (!_glows.TryGetValue(agent, out var glow))
         {
-            _winGlow.Stop();
-            _glow.ShowGlow();
+            _glows[agent] = glow = new WindowGlow();
+            Own(glow);
         }
+        glow.Track(Activity.TargetHandle, $"{agent} kaam kar raha hai", Theme.AgentColor(agent));
     }
 
     private async Task CheckUpdateQuiet()
