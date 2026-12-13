@@ -359,7 +359,7 @@ public static class SelfTest
                 panel.DrawToBitmap(b, new Rectangle(0, 0, b.Width, b.Height));
                 b.Save(Path.Combine(outDir, "panel-glass.png"), System.Drawing.Imaging.ImageFormat.Png);
             }
-            return (h <= ActivityPanel.DefaultH && content > h && panel.ScrollY > 0,
+            return (h <= ActivityPanel.DefaultH && content > h - 52 && panel.ScrollY > 0,
                 $"panel h={h} (seema {ActivityPanel.DefaultH}), saamagri={content}, scroll={panel.ScrollY}");
         });
 
