@@ -405,6 +405,27 @@ python3 helper/harkdesktop.py type <pc> --keyboard "sirf jab pattern na chale"
 `tile` malik ki khidki (`--keep`, ya abhi saamne wali) ko nahi chhedta, focus
 nahi chheenta, aur jawab me har khidki ki maangi/mili jagah deta hai.
 
+**Window LOCK + virtual input + foreground guard:**
+```bash
+python3 helper/harkdesktop.py lock <pc> --window Notepad --minutes 30   # apni window baant lo
+python3 helper/harkdesktop.py unlock <pc> --window Notepad              # ya unlock <pc> --all
+python3 helper/harkdesktop.py vclick <pc> --window Notepad @e5          # PostMessage click
+python3 helper/harkdesktop.py vtype <pc> --window Notepad "namaste"    # WM_CHAR type
+```
+Kaam shuru se pehle har agent apni window `lock` kare (default 30 min, renew
+dobara lock se): dusra agent us window par tap/type/key/scroll/focus/tile/
+vclick/vtype karega to saaf `LOCKED_BY_OTHER` (holder + bache second ke saath)
+milega, kaam bilkul nahi hoga; padhna sab kar sakte hain. Lock `board`,
+`status` aur `windows` (`locked_by`) me dikhta hai; samay khatam ho to apne
+aap chhootta hai. `vclick`/`vtype` sirf PostMessage raasta hai — asli cursor/
+focus kabhi nahi hilta, Chromium/Electron par saaf `VIRTUAL_CLICK_FAILED`/
+`VIRTUAL_TYPE_FAILED` (foreground fallback nahi); jawab me `posted` +
+`verified` (screen/padh kar jaanch; `null` = asar dikha nahi, andha dobara
+mat karo). Malik haal me (3 s ke andar) asli mouse/keyboard chala raha ho to
+saamne wala kaam (focus/asli input) `OWNER_BUSY` se rukta hai — background
+(pattern/vclick/vtype) chalta rehta hai; malik ka apna click lock/lease wali
+window par us agent ko Pause kar deta hai.
+
 **Full screen:** saamne full-screen khidki ho to bhi upar beech me
 "Hark: N agent kaam kar rahe · Sab roko" goli dikhti hai (click = Pause), aur
 har agent ki khidki ke upar uski apni "Roko" goli.
