@@ -35,14 +35,21 @@ public sealed class CommandHandler
     public JsonNode Execute(string cmd, JsonObject args)
     {
         if (cmd == "status") return Status();
+        // Agent apni soch batata hai — Pause me bhi chalta hai (sirf panel badalta hai).
+        if (cmd is "plan" or "narrate") return Plan(args);
         if (_isPaused())
             throw new CommandError("PAUSED", "PC par Pause chalu hai — tray se Resume karo");
         _onActivity(cmd);
         Log.Write($"command: {cmd}");
         _onStart(cmd);
+        var watch = Stopwatch.StartNew();
+        var ok = false;
+        // Agent har command ke saath chhota "doing" bhi bhej sakta hai.
+        if (args["doing"]?.GetValue<string>() is { } doingNow)
+            Activity.SetPlan(null, doingNow, null, null, null);
         try
         {
-            return cmd switch
+            var result = cmd switch
             {
                 "screen" => Screen(args),
                 "tap" or "click" => Tap(args),
@@ -59,8 +66,40 @@ public sealed class CommandHandler
                 "focus_window" => FocusWindow(args),
                 _ => throw new CommandError("unknown_cmd", $"ye command nahi hai: {cmd}"),
             };
+            ok = true;
+            return result;
         }
-        finally { _onEnd(cmd); }
+        finally
+        {
+            Activity.AddTool(cmd, ToolDetail(cmd, args), watch.ElapsedMilliseconds, ok);
+            _onEnd(cmd);
+        }
+    }
+
+    // Panel ke liye ek line: command kis cheez par chala.
+    private static string ToolDetail(string cmd, JsonObject args)
+    {
+        string? S(string k) => args[k] is JsonValue v && v.TryGetValue<string>(out var x) ? x : null;
+        return cmd switch
+        {
+            "tap" or "click" => S("text") ?? S("id") ?? (args["x"] != null ? $"({args["x"]}, {args["y"]})" : ""),
+            "type" => S("text") is { } t ? $"\"{(t.Length > 30 ? t[..30] + "…" : t)}\"" : "",
+            "key" => S("keys") ?? S("key") ?? "",
+            "shell" => S("command") ?? "",
+            "open_app" => S("name") ?? S("path") ?? "",
+            "list_files" => S("path") ?? "",
+            "wait_for" => S("text") ?? "",
+            "batch" or "workflow" => $"{(args["steps"] as JsonArray)?.Count ?? 0} kadam",
+            _ => S("window") ?? S("process") ?? "",
+        };
+    }
+
+    private JsonObject Plan(JsonObject args)
+    {
+        string? S(string k) => args[k]?.GetValue<string>();
+        if (args["clear"]?.GetValue<bool>() == true) Activity.Clear();
+        Activity.SetPlan(S("goal"), S("doing"), S("not_doing"), S("next"), S("using"));
+        return new JsonObject { ["ok"] = true, ["note"] = "panel par dikh raha hai" };
     }
 
     private JsonObject Status() => new()
@@ -74,6 +113,7 @@ public sealed class CommandHandler
         ["version"] = Program.Version,
         // Background chaal: window/process do to pattern se bina focus chhine.
         ["background"] = "pattern",
+        ["panel"] = "plan command se goal/doing/not_doing/next/using bhejo",
     };
 
     private void EnsureUsable(ScreenReader.Snapshot snap)
@@ -93,13 +133,19 @@ public sealed class CommandHandler
         var title = args["window"]?.GetValue<string>();
         var process = args["process"]?.GetValue<string>();
         if (title == null && process == null)
+        {
+            var fg = Native.GetForegroundWindow();
+            var (_, fgProc) = Native.WindowProcess(fg);
+            Activity.SetTarget(fg, fgProc, Native.WindowTitle(fg));
             return (_screen.Capture(), false);
+        }
         var match = Native.VisibleWindows().FirstOrDefault(w =>
             (title == null || w.Title.Contains(title, StringComparison.OrdinalIgnoreCase)) &&
             (process == null || w.Process.Equals(process, StringComparison.OrdinalIgnoreCase)));
         if (match == null)
             throw new CommandError("not_found",
                 "is naam ki window nahi mili — windows suchi dekho");
+        Activity.SetTarget(match.Handle, match.Process, match.Title);
         var snap = _screen.CaptureWindow(match.Handle);
         return (snap, match.Handle != Native.GetForegroundWindow());
     }
@@ -399,6 +445,7 @@ public sealed class CommandHandler
         if (Native.IsLocked())
             throw new CommandError("LOCKED", "PC lock hai");
         var background = args["background"]?.GetValue<bool>() ?? false;
+        Activity.SetTargetText(Activity.KindOf(Path.GetFileNameWithoutExtension(name)), "khol raha: " + name);
         try
         {
             // Background: window khule par focus na chhine (har app maanta nahi).
@@ -466,6 +513,7 @@ public sealed class CommandHandler
         var shell = (args["shell"]?.GetValue<string>() ?? "powershell").ToLowerInvariant();
         var timeoutMs = Math.Clamp(args["timeout_ms"]?.GetValue<int>() ?? 30000, 1000, 110000);
         Log.Write($"shell ({shell}): {command}");
+        Activity.SetTargetText("shell", shell == "cmd" ? "Command Prompt (chhupa, bina window)" : "PowerShell (chhupa, bina window)");
         _onActivity("shell: " + (command.Length > 60 ? command[..60] + "…" : command));
 
         var psi = shell == "cmd"

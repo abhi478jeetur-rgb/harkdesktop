@@ -20,6 +20,9 @@ public sealed class Config
     public bool FloatVisible { get; set; } = true; // floating button dikhe ya nahi
     public int FloatX { get; set; } = -1;          // floating button ki jagah (-1 = default)
     public int FloatY { get; set; } = -1;
+    public bool PanelAuto { get; set; } = true;    // kaam shuru hote hi Live panel khud khule
+    public int PanelX { get; set; } = -1;
+    public int PanelY { get; set; } = -1;
     public List<string> AllowedFolders { get; set; } = new();
 
     public static string Dir =>

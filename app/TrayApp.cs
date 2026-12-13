@@ -14,6 +14,8 @@ public sealed class TrayApp : ApplicationContext
     private readonly NotifyIcon _icon;
     private readonly MainForm _form;
     private readonly GlowForm _glow = new();
+    private readonly WindowGlow _winGlow = new();
+    private readonly ActivityPanel _panel;
     private readonly MarkerPool _markers = new();
     private readonly FloatingButton _floating;
     private RelayClient _relay = null!;
@@ -28,6 +30,10 @@ public sealed class TrayApp : ApplicationContext
         _cfg = cfg;
         _ui = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
         _form = new MainForm(cfg, this);
+        _panel = new ActivityPanel(() => Working, () => _paused, TogglePause);
+        _panel.Moved = pos => { _cfg.PanelX = pos.X; _cfg.PanelY = pos.Y; _cfg.Save(); };
+        // Target window badle to roshni wahin chali jaye.
+        Activity.Changed += () => _ui.Post(_ => { if (Working) UpdateGlow(); }, null);
         _icon = new NotifyIcon
         {
             Icon = MakeIcon(Theme.Offline),
@@ -71,6 +77,7 @@ public sealed class TrayApp : ApplicationContext
     {
         var menu = new ContextMenuStrip { Renderer = Theme.MenuRenderer };
         menu.Items.Add("HarkDesktop kholo", null, (_, _) => ShowForm());
+        menu.Items.Add("Live panel dikhao", null, (_, _) => ShowPanel());
         menu.Items.Add(new ToolStripSeparator());
         var pauseItem = new ToolStripMenuItem("Pause karo (Ctrl+Alt+P)");
         pauseItem.Click += (_, _) => TogglePause();
@@ -107,6 +114,13 @@ public sealed class TrayApp : ApplicationContext
             ApplyAutoStart();
         };
         menu.Items.Add(autoItem);
+        var panelAuto = new ToolStripMenuItem("Kaam par Live panel khud kholo")
+        {
+            Checked = _cfg.PanelAuto,
+            CheckOnClick = true,
+        };
+        panelAuto.Click += (_, _) => { _cfg.PanelAuto = panelAuto.Checked; _cfg.Save(); };
+        menu.Items.Add(panelAuto);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Update check karo", null, async (_, _) =>
             await UpdateChecker.CheckAsync(manual: true));
@@ -150,6 +164,7 @@ public sealed class TrayApp : ApplicationContext
         pauseItem.Click += (_, _) => TogglePause();
         menu.Items.Add(pauseItem);
         menu.Items.Add("HarkDesktop khidki kholo", null, (_, _) => ShowForm());
+        menu.Items.Add("Live panel dikhao", null, (_, _) => ShowPanel());
         menu.Items.Add("Update check karo", null, async (_, _) =>
             await UpdateChecker.CheckAsync(manual: true));
         menu.Items.Add(new ToolStripSeparator());
@@ -196,7 +211,8 @@ public sealed class TrayApp : ApplicationContext
         _ui.Post(_ =>
         {
             _tailTimer?.Stop();
-            _glow.ShowGlow();
+            UpdateGlow();
+            if (_cfg.PanelAuto && !_panel.Visible) ShowPanel();
             RefreshVisuals();
         }, null);
     }
@@ -217,12 +233,34 @@ public sealed class TrayApp : ApplicationContext
                 if (_activeCount == 0)
                 {
                     _glow.HideGlow();
+                    _winGlow.Stop();
                     RefreshVisuals();
                 }
             };
             _tailTimer.Start();
             RefreshVisuals();
         }, null);
+    }
+
+    // Kaam ek window par ho to sirf usi ke kinare roshni; warna poori screen.
+    private void UpdateGlow()
+    {
+        var label = Activity.TargetKind == "browser"
+            ? "Hark browser me kaam kar raha hai"
+            : "Hark kaam kar raha hai";
+        if (_winGlow.Track(Activity.TargetHandle, label))
+            _glow.HideGlow();
+        else
+        {
+            _winGlow.Stop();
+            _glow.ShowGlow();
+        }
+    }
+
+    public void ShowPanel()
+    {
+        Point? saved = _cfg.PanelX >= 0 ? new Point(_cfg.PanelX, _cfg.PanelY) : null;
+        _panel.ShowAt(saved);
     }
 
     private void RefreshVisuals()
@@ -243,6 +281,8 @@ public sealed class TrayApp : ApplicationContext
             : _state == "paired" ? "HarkDesktop — juda hua (click = Pause)"
             : _state == "pending" ? "HarkDesktop — jodi-code ka intezaar"
             : "HarkDesktop — offline");
+        _panel.SetWorking(working && !_paused);
+        _panel.Invalidate();
         _form.RefreshState();
     }
 

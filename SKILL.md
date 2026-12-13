@@ -288,6 +288,22 @@ harkdesktop.py batch <pc> '[
 
 ---
 
+## 6b. Live panel — user ko dikhao kya chal raha hai (v0.3.0)
+
+PC par "Hark Live" panel (kone me, kabhi focus nahi chheenta) aur kaam wali window ke chaaron taraf chalti neeli roshni. Panel khud likhta hai: har command, kis app/browser/window par, kitna samay, safal ya fail. Agent ki soch tum bhejo:
+
+```bash
+python3 helper/harkdesktop.py plan <pc> --goal "GitHub repo ka README sudhaarna" \
+  --doing "VS Code me README.md khol raha hoon" \
+  --using "VS Code + chhupa PowerShell" \
+  --not-doing "Browser ko nahi chhoo raha (Muse extension sambhal raha hai)" \
+  --next "Heading theek karke commit karunga"
+```
+
+- Har bade kadam se pehle `plan` bhejo; chhote kadam par kisi bhi command ke args me `"doing": "..."` daal do.
+- Kaam khatm: `plan <pc> --clear`.
+- `plan` Pause me bhi chalta hai (sirf panel badalta hai, haath nahi).
+
 ## 7. Permission / toggle (user ke haath me)
 
 | Cheez | Kahan | Default |

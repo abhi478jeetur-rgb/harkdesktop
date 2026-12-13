@@ -37,6 +37,8 @@ Commands:
   windows <pc>                     khuli windowon ki suchi
   focus <pc> <title...> | focus <pc> --process <naam>
   status <pc>                      PC ki haalat (window, shell toggle, aadi)
+  plan <pc> [--goal ..] [--doing ..] [--not-doing ..] [--next ..] [--using ..] [--clear]
+                                   Live panel par agent ki soch dikhao
   cmd <pc> <cmd> [json-args]       koi bhi desktop command seedha
 
 Screen jawab: {window, process, lines: ["@e12 [button] \\"Save\\" tap"],
@@ -539,6 +541,28 @@ def cmd_status(args):
     print_json(send_command(args[0], "status", {}))
 
 
+def cmd_plan(args):
+    need(args, 2, 'plan <pc> --doing "..." [--goal/--not-doing/--next/--using "..."] [--clear]')
+    device, rest = args[0], list(args[1:])
+    flags = {"--goal": "goal", "--doing": "doing", "--not-doing": "not_doing",
+             "--next": "next", "--using": "using"}
+    body = {}
+    i = 0
+    while i < len(rest):
+        flag = rest[i]
+        if flag == "--clear":
+            body["clear"] = True
+            i += 1
+        elif flag in flags and i + 1 < len(rest):
+            body[flags[flag]] = rest[i + 1]
+            i += 2
+        else:
+            fail(f"plan: anjaan ya adhoora flag: {flag}", 2)
+    if not body:
+        fail("plan: kam se kam ek flag do (--doing ...)", 2)
+    print_json(send_command(device, "plan", body))
+
+
 # ---------------------------------------------------------------------------
 # Wait / batch / seedha cmd
 # ---------------------------------------------------------------------------
@@ -653,6 +677,7 @@ COMMANDS = {
     "windows": cmd_windows,
     "focus": cmd_focus,
     "status": cmd_status,
+    "plan": cmd_plan,
     "cmd": cmd_cmd,
 }
 

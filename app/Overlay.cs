@@ -435,3 +435,158 @@ public sealed class FloatingButton : LayeredForm
         base.Dispose(disposing);
     }
 }
+
+// Jis window par agent kaam kar raha hai, uske chaaron taraf chalti neeli
+// roshni (Muse ke tab-kinare jaisa) + upar chhoti goli "Hark kaam kar raha hai".
+// Click-through. Halkaapan: bitmap ek baar (PArgb, premultiply ki zaroorat
+// nahi), sirf kaam ke samay ~16fps, window hilne par jagah badalti hai.
+public sealed class WindowGlow : LayeredForm
+{
+    private const int GlowMargin = 14;      // window ke bahar roshni ki chaudai
+    private const int PillH = 24;
+    private readonly System.Windows.Forms.Timer _timer = new() { Interval = 62 };
+    private IntPtr _target;
+    private Rectangle _lastRect;
+    private Bitmap? _bmp;
+    private float _phase;
+    private string _label = "Hark kaam kar raha hai";
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Rect { public int Left, Top, Right, Bottom; }
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmGetWindowAttribute(IntPtr hwnd, int attr, out Rect rect, int size);
+    [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
+    [DllImport("user32.dll")] private static extern bool IsWindow(IntPtr hwnd);
+
+    public WindowGlow() : base(clickThrough: true)
+    {
+        _timer.Tick += (_, _) => Frame();
+    }
+
+    public bool Active => _timer.Enabled;
+
+    public bool Track(IntPtr hwnd, string label)
+    {
+        if (hwnd == IntPtr.Zero || !IsWindow(hwnd) || Native.IsIconic(hwnd)) return false;
+        _target = hwnd;
+        _label = label;
+        _lastRect = Rectangle.Empty;
+        if (!_timer.Enabled) _timer.Start();
+        Frame();
+        return true;
+    }
+
+    public void Stop()
+    {
+        _timer.Stop();
+        _target = IntPtr.Zero;
+        Hide();
+    }
+
+    private static Rectangle WinBounds(IntPtr hwnd)
+    {
+        // DWM ki asli seema (Windows 10/11 ki adrishya parchhai ke bina).
+        if (DwmGetWindowAttribute(hwnd, 9, out var r, Marshal.SizeOf<Rect>()) != 0)
+            GetWindowRect(hwnd, out r);
+        return Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom);
+    }
+
+    private void Frame()
+    {
+        if (_target == IntPtr.Zero || !IsWindow(_target) || Native.IsIconic(_target))
+        {
+            Hide();
+            return;
+        }
+        var win = WinBounds(_target);
+        if (win.Width < 40 || win.Height < 40) { Hide(); return; }
+        var outer = Rectangle.Inflate(win, GlowMargin, GlowMargin);
+        outer.Y -= PillH / 2; outer.Height += PillH / 2;
+        if (outer.Size != _lastRect.Size)
+        {
+            _bmp?.Dispose();
+            _bmp = new Bitmap(outer.Width, outer.Height, PixelFormat.Format32bppPArgb);
+        }
+        _lastRect = outer;
+        Location = outer.Location;
+        Size = outer.Size;
+        _phase = (_phase + 0.022f) % 1f;
+        Draw(_bmp!, win.Width, win.Height);
+        ShowNoActivate();
+        Render(_bmp!, 255, premultiplied: true);
+    }
+
+    private void Draw(Bitmap bmp, int ww, int wh)
+    {
+        using var g = Graphics.FromImage(bmp);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.Clear(Color.Transparent);
+        var top = GlowMargin + PillH / 2;
+        var frame = new Rectangle(GlowMargin, top, ww, wh);
+
+        // Narm bahari roshni: kuch gol-kone rekhayen, bahar halki.
+        for (var i = GlowMargin; i >= 1; i -= 2)
+        {
+            var t = 1f - (float)i / GlowMargin;
+            var a = (int)(Math.Pow(t, 2.2) * 110);
+            using var pen = new Pen(Color.FromArgb(a, Theme.Accent), 2);
+            using var p = Theme.Rounded(Rectangle.Inflate(frame, i, i), 10 + i);
+            g.DrawPath(pen, p);
+        }
+
+        // Chalti chamak: kinare par ghoomta ujla hissa (conic jaisa).
+        using var edgePath = Theme.Rounded(frame, 9);
+        var cx = frame.Left + frame.Width / 2f;
+        var cy = frame.Top + frame.Height / 2f;
+        var angle = _phase * 360f;
+        using (var basePen = new Pen(Color.FromArgb(170, Theme.Accent), 2.4f))
+            g.DrawPath(basePen, edgePath);
+        var span = Math.Max(frame.Width, frame.Height);
+        using (var sweep = new LinearGradientBrush(
+            new RectangleF(cx - span, cy - span, span * 2, span * 2),
+            Color.FromArgb(0, Theme.AccentBright), Color.FromArgb(255, 200, 225, 255), angle))
+        {
+            var blend = new ColorBlend
+            {
+                Colors = new[]
+                {
+                    Color.FromArgb(0, Theme.AccentBright),
+                    Color.FromArgb(0, Theme.AccentBright),
+                    Color.FromArgb(255, 190, 220, 255),
+                    Color.FromArgb(0, Theme.AccentBright),
+                    Color.FromArgb(0, Theme.AccentBright),
+                },
+                Positions = new[] { 0f, 0.42f, 0.5f, 0.58f, 1f },
+            };
+            sweep.InterpolationColors = blend;
+            using var pen = new Pen(sweep, 3.2f);
+            g.DrawPath(pen, edgePath);
+        }
+
+        // Upar beech me goli.
+        using var font = new Font("Segoe UI Semibold", 8.5f);
+        var text = _label;
+        var tw = TextRenderer.MeasureText(text, font).Width;
+        var pill = new Rectangle(GlowMargin + ww / 2 - (tw + 34) / 2, GlowMargin - 2, tw + 34, PillH);
+        using (var pp = Theme.Rounded(pill, PillH / 2))
+        {
+            using var fill = new SolidBrush(Color.FromArgb(240, Theme.Bg));
+            g.FillPath(fill, pp);
+            using var pen = new Pen(Color.FromArgb(200, Theme.Accent), 1.2f);
+            g.DrawPath(pen, pp);
+        }
+        var pulse = (float)(0.5 + 0.5 * Math.Sin(_phase * Math.PI * 8));
+        using (var dot = new SolidBrush(Color.FromArgb((int)(140 + 115 * pulse), Theme.AccentBright)))
+            g.FillEllipse(dot, pill.Left + 12, pill.Top + PillH / 2 - 4, 8, 8);
+        // PArgb bitmap par TextRenderer (GDI) alpha bigaadta hai — GDI+ se likho.
+        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+        using var brush = new SolidBrush(Theme.Text);
+        g.DrawString(text, font, brush, pill.Left + 24, pill.Top + 4);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) { _timer.Dispose(); _bmp?.Dispose(); }
+        base.Dispose(disposing);
+    }
+}
