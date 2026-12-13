@@ -171,6 +171,34 @@ public static class SelfTest
                 $"{shotBytes} bytes, {shotChunks} tukde, pehla tukda {firstLen} base64 akshar");
         });
 
+        long mapBytes = 0, mapMs = 0, mapMs2 = 0;
+        Check("teesra raasta: Win32 naksha (bina tasveer)", () =>
+        {
+            var m = ScreenMap.Map(formHandle, useOcr: false);
+            var lines = (m["lines"] as JsonArray)!.Select(n => n!.GetValue<string>()).ToList();
+            var dabao = lines.FirstOrDefault(l => l.Contains("Dabao") && l.StartsWith("@w"));
+            if (dabao == null) return (false, string.Join(" | ", lines));
+            Cmd("tap", W(new JsonObject { ["ref"] = dabao.Split(' ')[0] }));
+            Thread.Sleep(300);
+            var clicks = 0; form.Invoke(() => clicks = form.Clicks);
+            return (clicks == 3, $"{lines.Count} lines, ref={dabao.Split(' ')[0]}, posted click ke baad clicks={clicks}");
+        });
+
+        Check("teesra raasta: OCR naksha, screenshot se kitna halka", () =>
+        {
+            JsonObject m;
+            try { m = ScreenMap.Map(formHandle); }
+            catch (CommandError e) when (e.Code == "ocr_unavailable") { throw new SkipException(e.Message); }
+            mapMs = m["ms"]!.GetValue<long>();
+            mapBytes = System.Text.Encoding.UTF8.GetByteCount(m.ToJsonString());
+            var m2 = ScreenMap.Map(formHandle);
+            mapMs2 = m2["ms"]!.GetValue<long>();
+            var lines = (m["lines"] as JsonArray)!.Select(n => n!.GetValue<string>()).ToList();
+            var ocrHit = lines.Any(l => l.StartsWith("@o") && l.Contains("Dabao", StringComparison.OrdinalIgnoreCase));
+            return (ocrHit && m2["unchanged"]!.GetValue<bool>(),
+                $"{lines.Count} lines, {mapBytes} bytes, pehli baar {mapMs}ms, dobara (badlav nahi) {mapMs2}ms, OCR ne Dabao padha={ocrHit}");
+        });
+
         Check("raasta-jaanch: bahar ke folder band", () =>
         {
             var bad = new[] { @"C:\Windows\System32\x.dll", PathGuard.DefaultInbox + @"\..\..\evil.txt" };
@@ -260,6 +288,9 @@ public static class SelfTest
             ["screen_ms"] = screenMs,
             ["screenshot_bytes"] = shotBytes,
             ["screenshot_chunks"] = shotChunks,
+            ["map_bytes"] = mapBytes,
+            ["map_ms_first"] = mapMs,
+            ["map_ms_unchanged"] = mapMs2,
             ["total_ms"] = total.ElapsedMilliseconds,
         };
         var outPath = Environment.GetEnvironmentVariable("HARK_SELFTEST_OUT") ?? "selftest.json";

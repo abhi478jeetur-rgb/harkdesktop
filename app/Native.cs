@@ -132,6 +132,15 @@ public static class Native
         return ShellExecuteEx(ref info);
     }
 
+    [StructLayout(LayoutKind.Sequential)] private struct WinRect { public int L, T, R, B; }
+    [DllImport("user32.dll", EntryPoint = "GetWindowRect")] private static extern bool GetWindowRectRaw(IntPtr h, out WinRect r);
+    public static bool GetWindowRectPublic(IntPtr h, out System.Drawing.Rectangle rect)
+    {
+        var ok = GetWindowRectRaw(h, out var r);
+        rect = System.Drawing.Rectangle.FromLTRB(r.L, r.T, r.R, r.B);
+        return ok;
+    }
+
     // Background window ki tasveer bina saamne laye (PrintWindow).
     // Kuch app (game/hardware-accelerated) khaali tasveer dete hain.
     [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hWnd, out Rect rect);

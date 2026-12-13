@@ -28,7 +28,7 @@ public sealed class CommandHandler
     };
     private static readonly HashSet<string> ReadCmds = new()
     {
-        "screen", "screenshot", "screenshot_chunk", "windows", "list_files", "wait_for", "outcome", "file_info",
+        "screen", "screenshot", "screenshot_chunk", "windows", "list_files", "wait_for", "outcome", "file_info", "map",
     };
 
     public CommandHandler(Config cfg, Func<bool> isPaused, Action<string> onActivity,
@@ -105,6 +105,7 @@ public sealed class CommandHandler
             var result = cmd switch
             {
                 "screen" => Screen(args),
+                "map" => MapCmd(args),
                 "tap" or "click" => Tap(args),
                 "type" => Type(args),
                 "key" => Key(args),
@@ -257,7 +258,34 @@ public sealed class CommandHandler
         var (snap, background) = CaptureTarget(args);
         var json = _screen.ScreenJson(snap);
         json["background"] = background;
+        // Teesra raasta apne aap: UIA khaali ho to PC par hi screen nichod kar
+        // text-naksha (tasveer nahi). Screenshot sabse aakhir me.
+        if (snap.Lines.Count == 0 && !(args["no_map"]?.GetValue<bool>() ?? false))
+        {
+            try { json["map"] = ScreenMap.Map(snap.Handle); }
+            catch (CommandError e) { json["map_error"] = $"[{e.Code}] {e.Message}"; }
+        }
         return json;
+    }
+
+    private JsonObject MapCmd(JsonObject args)
+    {
+        IntPtr handle;
+        if (args["window"] == null && args["process"] == null) handle = Native.GetForegroundWindow();
+        else
+        {
+            var title = args["window"]?.GetValue<string>();
+            var process = args["process"]?.GetValue<string>();
+            var match = Native.VisibleWindows().FirstOrDefault(w =>
+                (title == null || w.Title.Contains(title, StringComparison.OrdinalIgnoreCase)) &&
+                (process == null || w.Process.Equals(process, StringComparison.OrdinalIgnoreCase)))
+                ?? throw new CommandError("not_found", "is naam ki window nahi mili — windows suchi dekho");
+            handle = match.Handle;
+        }
+        var (_, proc) = Native.WindowProcess(handle);
+        if (Guard.IsBlocked(proc, Native.WindowTitle(handle)) || Guard.IsUac(proc))
+            throw new CommandError("GUARD_BLOCKED", "is window ka naksha nahi banega (suraksha rok)");
+        return ScreenMap.Map(handle, args["ocr"]?.GetValue<bool>() ?? true);
     }
 
     // Action ke baad screen ke settle hone ka intezaar, phir taaza dhacha.
@@ -287,6 +315,13 @@ public sealed class CommandHandler
         var (snap, background) = CaptureTarget(args);
         EnsureUsable(snap);
         AutomationElement? el = null;
+        if (args["ref"]?.GetValue<string>() is string mapRef && ScreenMap.IsMapRef(mapRef))
+        {
+            var b = ScreenMap.Resolve(mapRef);
+            var mx = b.Left + b.Width / 2; var my = b.Top + b.Height / 2;
+            Glide(mx, my, Math.Max(8, Math.Min(b.Width, b.Height)));
+            return PointerClick(snap, background, mx, my, args["right"]?.GetValue<bool>() ?? false, $"{mapRef} par click", args);
+        }
         if (args["ref"]?.GetValue<string>() is string refName) el = _screen.ResolveRef(refName);
         else if (args["text"]?.GetValue<string>() is string text)
         {
@@ -379,7 +414,17 @@ public sealed class CommandHandler
         var (snap, background) = CaptureTarget(args);
         EnsureUsable(snap);
         AutomationElement? el = null;
-        if (args["ref"]?.GetValue<string>() is string refName) el = _screen.ResolveRef(refName);
+        if (args["ref"]?.GetValue<string>() is string mapRef && ScreenMap.IsMapRef(mapRef))
+        {
+            var b = ScreenMap.Resolve(mapRef);
+            if (background) { GainForeground(snap, $"{mapRef} me type", args); background = false; }
+            Glide(b.Left + b.Width / 2, b.Top + b.Height / 2);
+            var (posted, _) = BackgroundInput.Click(snap.Handle, b.Left + b.Width / 2, b.Top + b.Height / 2, false);
+            if (!posted) Input.Click(b.Left + b.Width / 2, b.Top + b.Height / 2);
+            Thread.Sleep(120);
+            args.Remove("ref");
+        }
+        else if (args["ref"]?.GetValue<string>() is string refName) el = _screen.ResolveRef(refName);
         if (el != null)
         {
             var isPassword = false;

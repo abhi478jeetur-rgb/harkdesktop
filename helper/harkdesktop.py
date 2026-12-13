@@ -34,6 +34,10 @@ Commands:
                                    shell toggle band ho to error aayega
   wait <pc> --text "..." | --gone "..." | --window "..." [--timeout ms]
   batch <pc> '<json steps>' | batch <pc> @steps.json
+  map <pc> [--window <title> | --process <naam>] [--no-ocr]
+                                   teesra raasta: app dhacha na de to PC par hi
+                                   screen nichod kar text-naksha (@o/@w ref),
+                                   tasveer nahi. screen khaali ho to apne aap aata hai
   windows <pc>                     khuli windowon ki suchi
   focus <pc> <title...> | focus <pc> --process <naam>
   status <pc>                      PC ki haalat (window, shell toggle, aadi)
@@ -702,6 +706,15 @@ def cmd_batch(args):
         raise SystemExit(3)
 
 
+def cmd_map(args):
+    need(args, 1, "map <pc> [--window <title> | --process <naam>] [--no-ocr]")
+    rest = [a for a in args[1:] if a != "--no-ocr"]
+    target, _ = extract_target(rest)
+    if "--no-ocr" in args:
+        target["ocr"] = False
+    print_json(send_command(args[0], "map", target, timeout_ms=30000))
+
+
 def cmd_ask(args):
     need(args, 2, 'ask <pc> "<sawaal>"')
     print_json(send_command(args[0], "ask", {"question": " ".join(args[1:])}, timeout_ms=60000))
@@ -880,6 +893,7 @@ COMMANDS = {
     "status": cmd_status,
     "plan": cmd_plan,
     "ask": cmd_ask,
+    "map": cmd_map,
     "outcome": cmd_outcome,
     "put": cmd_put,
     "get": cmd_get,

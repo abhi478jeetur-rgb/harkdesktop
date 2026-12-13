@@ -47,6 +47,7 @@ public sealed class ScreenReader : IDisposable
         // pehli baar khaali aaye to zara ruk kar ek baar aur.
         if (snap.Lines.Count == 0 && BackgroundInput.IsChromium(handle))
         {
+            ScreenMap.WakeChromium(handle); // render widget ko UIA client ka sandesh
             Thread.Sleep(700);
             snap = CaptureOnce(handle);
         }
