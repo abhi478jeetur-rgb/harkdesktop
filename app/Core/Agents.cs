@@ -161,9 +161,12 @@ public static class Agents
     {
         var agents = new JsonArray();
         var leases = WindowLeases.Snapshot();
+        var locks = WindowLocks.Snapshot();
         foreach (var b in Active(60))
         {
             var held = leases.Where(l => l.Agent.Equals(b.Name, StringComparison.OrdinalIgnoreCase))
+                .Select(l => (JsonNode)$"{l.Label} ({l.SecondsLeft}s)").ToArray();
+            var locked = locks.Where(l => l.Agent.Equals(b.Name, StringComparison.OrdinalIgnoreCase))
                 .Select(l => (JsonNode)$"{l.Label} ({l.SecondsLeft}s)").ToArray();
             agents.Add(new JsonObject
             {
@@ -173,6 +176,7 @@ public static class Agents
                 ["window"] = b.Target, ["last_cmd"] = b.LastCmd,
                 ["paused"] = b.Paused,
                 ["leases"] = new JsonArray(held),
+                ["locks"] = new JsonArray(locked),
                 ["seconds_ago"] = (int)(Now() - b.Last).TotalSeconds,
             });
         }
@@ -184,7 +188,13 @@ public static class Agents
         {
             ["agents"] = agents,
             ["notes"] = notes,
-            ["rule"] = "padhna sab kar sakte hain; likhna (tap/type/key) ek window par ek samay ek agent — lease dekho",
+            ["locks"] = new JsonArray(locks.Select(l => (JsonNode)new JsonObject
+            {
+                ["window"] = l.Label, ["holder"] = l.Agent, ["handle"] = l.Handle,
+                ["seconds_left"] = l.SecondsLeft,
+            }).ToArray()),
+            ["rule"] = "padhna sab kar sakte hain; likhna (tap/type/key) ek window par ek samay ek agent — " +
+                       "kaam shuru se pehle apni window lock karo, dusre ki lock wali window par likhna LOCKED_BY_OTHER dega",
         };
     }
 
@@ -249,6 +259,111 @@ public static class WindowLeases
                 .Select(kv => (kv.Key, kv.Value.Agent, kv.Value.Label,
                     (int)Math.Ceiling((kv.Value.Until - Now()).TotalSeconds)))
                 .ToList();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Window LOCK: lease (20 s, likhte samay ki) se lambi baant. Kaam shuru hone
+// se pehle har agent apni window lock kare; jab tak lock hai dusra agent us
+// window par koi write command (tap/type/key/scroll/focus/tile/vclick/vtype)
+// nahi kar sakta — saaf LOCKED_BY_OTHER, kaam bilkul nahi hota. Padhna sab
+// kar sakte hain. Lock ka malik khud renew/unlock kare; samay khatam ho to
+// lock apne aap chhootta hai (agent gayab ho jaye to window atki na rahe).
+// Malik (PC wala) isse bandha nahi hai — uska haath hamesha sabse upar.
+// ---------------------------------------------------------------------------
+public static class WindowLocks
+{
+    public const int DefaultMinutes = 30;
+    public static Func<DateTime> Now = () => DateTime.UtcNow;
+    private sealed record Lock(string Agent, string Label, DateTime Since, DateTime Until);
+    private static readonly object Gate = new();
+    private static readonly Dictionary<long, Lock> Map = new();
+
+    private static Lock? Live(long handle)
+    {
+        if (!Map.TryGetValue(handle, out var l)) return null;
+        if (l.Until > Now()) return l;
+        Map.Remove(handle); // khatam lock saaf
+        return null;
+    }
+
+    private static CommandError Busy(Lock l, string label)
+    {
+        var left = Math.Max(1, (int)Math.Ceiling((l.Until - Now()).TotalSeconds));
+        return new CommandError("LOCKED_BY_OTHER",
+            $"ye window lock hai: \"{label}\" par \"{l.Agent}\" ka lock hai ({left}s bache). " +
+            "Padh sakte ho; likhne ke liye dusri window lo, board dekho, ya lock khatam/unlock ka intezaar karo",
+            new JsonObject { ["holder"] = l.Agent, ["seconds_left"] = left, ["window"] = label });
+    }
+
+    // Lock lo ya apna lock taaza karo. Dusre ka lock ho to LOCKED_BY_OTHER.
+    public static (string Agent, string Label, int SecondsLeft, bool Renewed) Acquire(
+        long handle, string agent, string label, int minutes = DefaultMinutes)
+    {
+        agent = Agents.Clean(agent);
+        minutes = Math.Clamp(minutes, 1, 240);
+        lock (Gate)
+        {
+            var cur = Live(handle);
+            if (cur != null && !cur.Agent.Equals(agent, StringComparison.OrdinalIgnoreCase))
+                throw Busy(cur, label);
+            var until = Now() + TimeSpan.FromMinutes(minutes);
+            Map[handle] = new Lock(agent, label, cur?.Since ?? Now(), until);
+            return (agent, label, minutes * 60, cur != null);
+        }
+    }
+
+    // Write se pehle ki jaanch: dusre ka lock hai to kaam roko.
+    public static void Check(long handle, string agent, string label)
+    {
+        agent = Agents.Clean(agent);
+        lock (Gate)
+        {
+            var cur = Live(handle);
+            if (cur != null && !cur.Agent.Equals(agent, StringComparison.OrdinalIgnoreCase))
+                throw Busy(cur, label);
+        }
+    }
+
+    // Sirf malik-agent khole. Lock hi na ho to false; dusre ka ho to error.
+    public static bool Release(long handle, string agent, string label)
+    {
+        agent = Agents.Clean(agent);
+        lock (Gate)
+        {
+            var cur = Live(handle);
+            if (cur == null) return false;
+            if (!cur.Agent.Equals(agent, StringComparison.OrdinalIgnoreCase))
+                throw Busy(cur, label);
+            Map.Remove(handle);
+            return true;
+        }
+    }
+
+    public static string? Holder(long handle)
+    {
+        lock (Gate) return Live(handle)?.Agent;
+    }
+
+    public static void ReleaseAll(string agent)
+    {
+        lock (Gate)
+            foreach (var k in Map.Where(kv => kv.Value.Agent.Equals(agent, StringComparison.OrdinalIgnoreCase))
+                         .Select(kv => kv.Key).ToList())
+                Map.Remove(k);
+    }
+
+    public static void Reset() { lock (Gate) Map.Clear(); }
+
+    public static List<(long Handle, string Agent, string Label, int SecondsLeft)> Snapshot()
+    {
+        lock (Gate)
+        {
+            foreach (var k in Map.Keys.ToList()) Live(k); // khatam saaf
+            return Map.Select(kv => (kv.Key, kv.Value.Agent, kv.Value.Label,
+                    Math.Max(1, (int)Math.Ceiling((kv.Value.Until - Now()).TotalSeconds))))
+                .ToList();
+        }
     }
 }
 
