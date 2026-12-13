@@ -178,9 +178,16 @@ public sealed class ActivityPanel : Form
     private Rectangle _resizeStart;
     private Point _resizeMouse;
     private int? _userH;                  // malik ne lambai tay ki to wahi; double-click grip = auto
-    private int _toolScroll;               // 0 = sabse naya dikh raha (neeche chipka)
-    private int _lastToolCount;
-    private const int ToolRows = 6;
+    private int _toolScroll;               // purana hisaab (selftest); asal scroll _scrollY hai
+    private const int ToolRows = 10;
+    // v0.6.5 malik ki baat: panel aakaar STHIR rahe — agent badhein to
+    // panel bada na ho, andar scroll ho. Malik khud resize kare to ho.
+    public const int DefaultH = 580;
+    private int _scrollY;                  // body kitna upar khiska hai
+    private int _contentH;                 // poori saamagri ki lambai
+    private const int HeaderH = 52;        // sir sthir, body scroll hoti hai
+    public int ContentHeight => _contentH;
+    public int ScrollY { get => _scrollY; set { _scrollY = Math.Max(0, value); Invalidate(); } }
     private readonly System.Windows.Forms.Timer _snap = new() { Interval = 15 };
     private Point _snapFrom, _snapTo;
     private DateTime _snapStart;
@@ -229,17 +236,17 @@ public sealed class ActivityPanel : Form
         // Mouse wheel / kinare se lambai: Ctrl+wheel par chaudai badlo.
         MouseWheel += (_, e) =>
         {
-            if ((ModifierKeys & Keys.Control) == 0)
+            if ((ModifierKeys & Keys.Control) != 0)
             {
-                if (!_toolsRect.Contains(e.Location)) return;
-                var max = Math.Max(0, Activity.RecentTools().Count - ToolRows);
-                _toolScroll = Math.Clamp(_toolScroll + Math.Sign(e.Delta), 0, max);
-                Invalidate();
+                W = Math.Clamp(W + Math.Sign(e.Delta) * 30, 280, 620);
+                Width = W;
+                Relayout();
                 return;
             }
-            W = Math.Clamp(W + Math.Sign(e.Delta) * 30, 280, 620);
-            Width = W;
-            Relayout();
+            // List lambi ho to panel ke andar scroll — aakaar wahi rehta hai.
+            var maxScroll = Math.Max(0, _contentH - (Height - HeaderH));
+            _scrollY = Math.Clamp(_scrollY - Math.Sign(e.Delta) * 56, 0, maxScroll);
+            Invalidate();
         };
         // Chhodne par panel narmi se wapas screen ke andar (ease-out, 220 ms).
         _snap.Tick += (_, _) =>
@@ -259,6 +266,16 @@ public sealed class ActivityPanel : Form
     }
 
     protected override bool ShowWithoutActivation => true;
+
+    // Gol kinare sach me: khidki ka aakaar hi gol (demo jaisa sheesha).
+    protected override void OnResize(EventArgs e)
+    {
+        base.OnResize(e);
+        if (Width < 40 || Height < 40) return;
+        var old = Region;
+        Region = new Region(Theme.Rounded(new Rectangle(0, 0, Width, Height), 18));
+        old?.Dispose();
+    }
 
     protected override CreateParams CreateParams
     {
@@ -307,11 +324,17 @@ public sealed class ActivityPanel : Form
         _dirty = true;
     }
 
-    // Lambai saamagri ke hisaab se.
+    // Lambai STHIR (v0.6.5): agent/task badhne par panel bada nahi hota,
+    // saamagri andar scroll hoti hai. Malik resize kare to uski lambai.
     private void Relayout()
     {
         using var g = CreateGraphics();
-        var h = _userH ?? Measure(g, draw: false);
+        _contentH = Measure(g, draw: false);
+        var wa = Screen.FromControl(this).WorkingArea;
+        var h = _userH ?? (_compact ? 240 : DefaultH);
+        h = Math.Clamp(h, 200, Math.Max(240, wa.Height - 24));
+        var maxScroll = Math.Max(0, _contentH - (h - HeaderH));
+        _scrollY = Math.Clamp(_scrollY, 0, maxScroll);
         if (Height != h)
         {
             var bottom = Bottom;
@@ -338,9 +361,19 @@ public sealed class ActivityPanel : Form
         // --- Sir: haalat bindu/spinner + naam + Pause + band
         if (draw)
         {
-            g.Clear(Theme.PanelBg);
-            using var border = new Pen(Theme.PanelBorder);
-            g.DrawRectangle(border, 0, 0, Width - 1, Height - 1);
+            // Gehra sheesha: upar halki roshni se neeche gehra, gol kinare.
+            g.Clear(Theme.PanelBgBottom);
+            var full = new Rectangle(0, 0, Width, Height);
+            using (var path = Theme.Rounded(full, 18))
+            {
+                using var grad = new LinearGradientBrush(full, Theme.PanelBgTop, Theme.PanelBgBottom, 90f);
+                g.FillPath(grad, path);
+                using var border = new Pen(Theme.PanelBorder, 1.2f);
+                g.DrawPath(border, path);
+            }
+            // Sheeshe ki upari chamak: sir ke neeche patli roshni line.
+            using (var hi = new Pen(Color.FromArgb(70, Theme.PanelHi)))
+                g.DrawLine(hi, Pad, HeaderH - 4, W - Pad, HeaderH - 4);
             var dotColor = Theme.StateColor("paired", paused, working);
             if (working && !paused)
             {
@@ -354,7 +387,7 @@ public sealed class ActivityPanel : Form
                 using var dot = new SolidBrush(dotColor);
                 g.FillEllipse(dot, Pad + 4, y + 5, 10, 10);
             }
-            using var title = new Font("Segoe UI Semibold", 11.5f);
+            using var title = new Font("Segoe UI Semibold", 13f);
             TextRenderer.DrawText(g, "Hark Live", title, new Point(Pad + 26, y - 1), Theme.PanelText);
             var sub = paused ? "Pause" : working ? "kaam par" : "taiyaar";
             using var small = new Font("Segoe UI", 8.5f);
@@ -392,7 +425,14 @@ public sealed class ActivityPanel : Form
             g.DrawLine(x, _closeRect.Left + 6, _closeRect.Top + 6, _closeRect.Right - 6, _closeRect.Bottom - 6);
             g.DrawLine(x, _closeRect.Right - 6, _closeRect.Top + 6, _closeRect.Left + 6, _closeRect.Bottom - 6);
         }
-        y += 34;
+        y = HeaderH;
+        // Body scroll: sir (header) sthir, neeche ki saamagri khiskegi.
+        var gState = draw ? g.Save() : null;
+        if (draw)
+        {
+            g.SetClip(new Rectangle(1, HeaderH - 2, Width - 2, Height - HeaderH - 1));
+            g.TranslateTransform(0, -_scrollY);
+        }
 
         // --- Ijazat ka sawaal: sabse upar, peela kinara, teen button.
         if (Permission.Pending is { } ask)
@@ -449,7 +489,7 @@ public sealed class ActivityPanel : Form
         }
         y += 30;
 
-        if (_settings) { _agentRects.Clear(); _taskRects.Clear(); return SettingsView(g, draw, y, inner); }
+        if (_settings) { _agentRects.Clear(); _taskRects.Clear(); return FinishMeasure(g, draw, gState, SettingsView(g, draw, y, inner)); }
 
         // Kai agent saath: har agent ka APNA hissa (naam, rang, lakshya, abhi,
         // aage, kis window me, lease, task list) + apna "Roko/Chalao" — malik
@@ -487,29 +527,39 @@ public sealed class ActivityPanel : Form
                 _agentRects.Add((btn, a.Name));
                 if (draw)
                 {
-                    using var path = Theme.Rounded(rect, 10);
-                    using var fill = new SolidBrush(Theme.PanelCard);
-                    g.FillPath(fill, path);
                     var col = Theme.AgentColor(a.Name);
-                    using (var bar = new SolidBrush(col)) g.FillRectangle(bar, rect.Left, rect.Top + 8, 3, rect.Height - 16);
-                    using (var dot = new SolidBrush(col)) g.FillEllipse(dot, rect.Left + 12, rect.Top + 11, 8, 8);
-                    TextRenderer.DrawText(g, a.Name, nf, new Rectangle(rect.Left + 26, rect.Top + 6, inner - 120, 18), Theme.PanelText,
+                    using var path = Theme.Rounded(rect, 14);
+                    // Card me agent ke rang ki jhalak + upar roshni (sheesha).
+                    using (var grad = new LinearGradientBrush(rect,
+                        Theme.Blend(Theme.PanelCard, col, 0.30f),
+                        Theme.Blend(Theme.PanelCard, col, 0.10f), 90f))
+                        g.FillPath(grad, path);
+                    using (var pen = new Pen(Color.FromArgb(190, col), 1.4f)) g.DrawPath(pen, path);
+                    using (var bar = new SolidBrush(col))
+                    {
+                        using var bp = Theme.Rounded(new Rectangle(rect.Left + 5, rect.Top + 10, 5, rect.Height - 20), 2);
+                        g.FillPath(bar, bp);
+                    }
+                    using (var ring = new Pen(col, 1.6f)) g.DrawEllipse(ring, rect.Left + 15, rect.Top + 9, 11, 11);
+                    using (var dot = new SolidBrush(col)) g.FillEllipse(dot, rect.Left + 18, rect.Top + 12, 5, 5);
+                    using var nameF = new Font("Segoe UI Semibold", 10.5f);
+                    TextRenderer.DrawText(g, a.Name, nameF, new Rectangle(rect.Left + 32, rect.Top + 5, inner - 126, 20), col,
                         TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
-                    Pill(g, btn, a.Paused ? "Chalao" : "Roko", a.Paused ? Theme.PanelAccent : Theme.PanelCard2);
+                    Pill(g, btn, a.Paused ? "Chalao" : "Roko", a.Paused ? Theme.PanelAccent : col);
                     var ry = rect.Top + 28;
                     for (var i = 0; i < rows.Count; i++)
                     {
-                        TextRenderer.DrawText(g, rows[i].Label, lf, new Point(rect.Left + 26, ry + 2), Theme.PanelMuted);
-                        TextRenderer.DrawText(g, rows[i].Text, bf, new Rectangle(rect.Left + 80, ry, textW, rowH[i]),
+                        TextRenderer.DrawText(g, rows[i].Label, lf, new Point(rect.Left + 32, ry + 2), Theme.PanelMuted);
+                        TextRenderer.DrawText(g, rows[i].Text, bf, new Rectangle(rect.Left + 86, ry, textW - 6, rowH[i]),
                             rows[i].Label == "Abhi" && a.Paused ? Theme.Warning : Theme.PanelText,
                             TextFormatFlags.WordBreak);
                         ry += rowH[i];
                     }
-                    DrawTasks(g, a, rect.Left + 26, ry, inner - 38);
+                    DrawTasks(g, a, rect.Left + 32, ry, inner - 44);
                 }
                 else if (a.Tasks.Count > 0)
                 {
-                    _taskRects.Add((new Rectangle(Pad + 26, y + 30 + rowH.Sum(), inner - 38, 20), a.Name));
+                    _taskRects.Add((new Rectangle(Pad + 32, y + 30 + rowH.Sum(), inner - 44, 20), a.Name));
                 }
                 y += h + 6;
             }
@@ -520,7 +570,7 @@ public sealed class ActivityPanel : Form
         {
             var line = Activity.Doing.Length > 0 ? Activity.Doing : working ? "Command chal raha hai…" : "Taiyaar";
             y = Section(g, draw, y, inner, "ABHI", line, Theme.PanelText, Theme.PanelAccent);
-            return y + 4;
+            return FinishMeasure(g, draw, gState, y + 4);
         }
 
         if (!multi)
@@ -542,12 +592,17 @@ public sealed class ActivityPanel : Form
                 if (draw)
                 {
                     var rect = new Rectangle(Pad, y, inner, th);
-                    using var path = Theme.Rounded(rect, 10);
-                    using var fill = new SolidBrush(Theme.PanelCard);
-                    g.FillPath(fill, path);
-                    using var bar = new SolidBrush(Theme.AgentColor(me.Name));
-                    g.FillRectangle(bar, rect.Left, rect.Top + 8, 3, rect.Height - 16);
-                    DrawTasks(g, me, rect.Left + 12, rect.Top + 6, inner - 24);
+                    var col = Theme.AgentColor(me.Name);
+                    using var path = Theme.Rounded(rect, 14);
+                    using (var grad = new LinearGradientBrush(rect,
+                        Theme.Blend(Theme.PanelCard, col, 0.26f),
+                        Theme.Blend(Theme.PanelCard, col, 0.08f), 90f))
+                        g.FillPath(grad, path);
+                    using (var pen = new Pen(Color.FromArgb(190, col), 1.4f)) g.DrawPath(pen, path);
+                    using var bar = new SolidBrush(col);
+                    using (var bp = Theme.Rounded(new Rectangle(rect.Left + 5, rect.Top + 10, 5, rect.Height - 20), 2))
+                        g.FillPath(bar, bp);
+                    DrawTasks(g, me, rect.Left + 18, rect.Top + 6, inner - 30);
                 }
                 else
                 {
@@ -581,11 +636,7 @@ public sealed class ActivityPanel : Form
         // Tools — chhoti suchi
         var all = Activity.RecentTools();
         var multiTools = multi;
-        // Naya aaya aur malik upar scroll kiya hai to jagah wahi rahe.
-        if (_toolScroll > 0 && all.Count > _lastToolCount) _toolScroll += all.Count - _lastToolCount;
-        _lastToolCount = all.Count;
-        _toolScroll = Math.Clamp(_toolScroll, 0, Math.Max(0, all.Count - ToolRows));
-        var tools = all.Skip(Math.Max(0, all.Count - ToolRows - _toolScroll)).Take(ToolRows).ToList();
+        var tools = all.Skip(Math.Max(0, all.Count - ToolRows)).ToList();
         _jumpRect = Rectangle.Empty;
         if (tools.Count > 0)
         {
@@ -593,7 +644,7 @@ public sealed class ActivityPanel : Form
             if (draw && all.Count > ToolRows)
             {
                 using var tf = new Font("Segoe UI", 7.5f);
-                TextRenderer.DrawText(g, $"{all.Count} me se · wheel se upar-neeche", tf,
+                TextRenderer.DrawText(g, $"{all.Count} me se · panel wheel se scroll", tf,
                     new Point(Pad + 44, y), Theme.PanelMuted);
             }
             if (draw)
@@ -622,13 +673,6 @@ public sealed class ActivityPanel : Form
                 }
                 y += 19;
             }
-            if (_toolScroll > 0)
-            {
-                // Neeche jaane ka button: sabse naye par wapas.
-                _jumpRect = new Rectangle(W / 2 - 52, y - 2, 104, 22);
-                if (draw) Pill(g, _jumpRect, $"↓ naya ({_toolScroll})", Theme.PanelAccent);
-                y += 24;
-            }
             y += 4;
         }
 
@@ -636,12 +680,48 @@ public sealed class ActivityPanel : Form
         {
             using var tiny = new Font("Segoe UI", 7.5f);
             TextRenderer.DrawText(g, $"v{Program.Version} · Ctrl+Alt+P = sab turant Pause (full screen me bhi)",
-                tiny, new Point(Pad, y + 5), Theme.Offline);
-            DrawGrip(g, Math.Min(y, Height - 28));
+                tiny, new Point(Pad, y + 5), Theme.PanelMuted);
         }
         _updateRect = Rectangle.Empty;
         y += 28;
-        return y + 6;
+        return FinishMeasure(g, draw, gState, y + 6);
+    }
+
+    // Body scroll ka hisaab band karo: clip/translate wapas, click wale
+    // hisse screen ke naap par (scroll ghata kar), scrollbar + sthir grip.
+    private int FinishMeasure(Graphics g, bool draw, GraphicsState? state, int contentBottom)
+    {
+        if (draw && state != null) g.Restore(state);
+        var contentH = Math.Max(0, contentBottom - HeaderH);
+        if (_scrollY != 0)
+        {
+            Rectangle Shift(Rectangle r) => r.IsEmpty ? r : new Rectangle(r.X, r.Y - _scrollY, r.Width, r.Height);
+            _yesRect = Shift(_yesRect); _leaseRect = Shift(_leaseRect); _noRect = Shift(_noRect);
+            _revokeRect = Shift(_revokeRect); _readRect = Shift(_readRect);
+            _updateRect = Shift(_updateRect); _folderRect = Shift(_folderRect);
+            _logRect = Shift(_logRect); _unblockRect = Shift(_unblockRect);
+            _jumpRect = Shift(_jumpRect); _toolsRect = Shift(_toolsRect);
+            for (var i = 0; i < _agentRects.Count; i++) _agentRects[i] = (Shift(_agentRects[i].Rect), _agentRects[i].Agent);
+            for (var i = 0; i < _taskRects.Count; i++) _taskRects[i] = (Shift(_taskRects[i].Rect), _taskRects[i].Agent);
+        }
+        if (draw)
+        {
+            var viewH = Height - HeaderH;
+            if (contentH > viewH && viewH > 40)
+            {
+                var track = new Rectangle(Width - 8, HeaderH + 6, 4, viewH - 30);
+                using (var tp = Theme.Rounded(track, 2))
+                using (var tb = new SolidBrush(Color.FromArgb(60, Theme.PanelHi))) g.FillPath(tb, tp);
+                var thumbH = Math.Max(28, track.Height * viewH / contentH);
+                var thumbY = track.Top + (track.Height - thumbH) * _scrollY / Math.Max(1, contentH - viewH);
+                var thumb = new Rectangle(track.X, thumbY, 4, thumbH);
+                using var hp = Theme.Rounded(thumb, 2);
+                using var hb = new SolidBrush(Theme.PanelAccent);
+                g.FillPath(hb, hp);
+            }
+            DrawGrip(g, Height - 30);
+        }
+        return contentH;
     }
 
     private void DrawGrip(Graphics g, int y)
@@ -670,9 +750,11 @@ public sealed class ActivityPanel : Form
             if (draw)
             {
                 var rect = new Rectangle(Pad, y, inner, cardH);
-                using var path = Theme.Rounded(rect, 10);
-                using var f = new SolidBrush(Theme.PanelCard);
-                g.FillPath(f, path);
+                using var path = Theme.Rounded(rect, 14);
+                using (var grad = new LinearGradientBrush(rect,
+                    Theme.Blend(Theme.PanelCard, Theme.PanelHi, 0.16f), Theme.PanelCard, 90f))
+                    g.FillPath(grad, path);
+                using (var pen = new Pen(Theme.PanelBorder)) g.DrawPath(pen, path);
                 TextRenderer.DrawText(g, label, lf, new Point(rect.Left + 12, rect.Top + 7), Theme.PanelMuted);
                 TextRenderer.DrawText(g, value, bf, new Rectangle(rect.Left + 12, rect.Top + 22, valueW, vh + 2),
                     Theme.PanelText, TextFormatFlags.WordBreak);
@@ -704,7 +786,6 @@ public sealed class ActivityPanel : Form
             using var tf = new Font("Segoe UI", 8f);
             TextRenderer.DrawText(g, "Ctrl+Alt+P turant Pause · × band karne par bhi kaam background me chalta hai · H button se panel wapas",
                 tf, new Rectangle(Pad, y, inner, 34), Theme.PanelMuted, TextFormatFlags.WordBreak);
-            DrawGrip(g, y + 20);
         }
         return y + 52;
     }
@@ -712,8 +793,10 @@ public sealed class ActivityPanel : Form
     private static void Pill(Graphics g, Rectangle r, string text, Color fill)
     {
         using var path = Theme.Rounded(r, r.Height / 2);
-        using var b = new SolidBrush(fill);
-        g.FillPath(b, path);
+        using (var grad = new LinearGradientBrush(r,
+            Theme.Blend(fill, Color.White, 0.28f), fill, 90f))
+            g.FillPath(grad, path);
+        using (var pen = new Pen(Color.FromArgb(90, Color.White))) g.DrawPath(pen, path);
         using var f = new Font("Segoe UI Semibold", 8.5f);
         TextRenderer.DrawText(g, text, f, r, Theme.OnFill(fill),
             TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
@@ -782,19 +865,22 @@ public sealed class ActivityPanel : Form
         if (draw)
         {
             var rect = new Rectangle(Pad, y, inner, cardH);
-            using var path = Theme.Rounded(rect, 10);
-            using var fill = new SolidBrush(Theme.PanelCard);
-            g.FillPath(fill, path);
+            using var path = Theme.Rounded(rect, 14);
+            var top = accent is Color ac ? Theme.Blend(Theme.PanelCard, ac, 0.22f) : Theme.Blend(Theme.PanelCard, Theme.PanelHi, 0.12f);
+            using (var grad = new LinearGradientBrush(rect, top, Theme.PanelCard, 90f))
+                g.FillPath(grad, path);
+            using (var pen = new Pen(accent is Color a2 ? Color.FromArgb(190, a2) : Theme.PanelBorder, 1.2f))
+                g.DrawPath(pen, path);
             if (accent is Color a)
             {
-                using var pen = new Pen(Color.FromArgb(150, a), 1.2f);
-                g.DrawPath(pen, path);
                 using var bar = new SolidBrush(a);
-                g.FillRectangle(bar, rect.Left, rect.Top + 10, 3, rect.Height - 20);
+                using var bp = Theme.Rounded(new Rectangle(rect.Left + 5, rect.Top + 10, 5, rect.Height - 20), 2);
+                g.FillPath(bar, bp);
             }
-            TextRenderer.DrawText(g, label, labelFont, new Point(rect.Left + 12, rect.Top + 7), Theme.PanelMuted);
+            TextRenderer.DrawText(g, label, labelFont, new Point(rect.Left + 18, rect.Top + 7),
+                accent ?? Theme.PanelMuted);
             TextRenderer.DrawText(g, body, bodyFont,
-                new Rectangle(rect.Left + 12, rect.Top + 22, textW, size.Height + 2),
+                new Rectangle(rect.Left + 18, rect.Top + 22, textW - 6, size.Height + 2),
                 color, TextFormatFlags.WordBreak);
         }
         return y + cardH + 8;
@@ -918,7 +1004,7 @@ public sealed class ActivityPanel : Form
 
     // Selftest ke liye bhi khule.
     public bool SettingsOpen { get => _settings; set { _settings = value; Relayout(); } }
-    public int ToolScroll { get => _toolScroll; set { _toolScroll = value; Relayout(); } }
+    public int ToolScroll { get => _toolScroll; set { _toolScroll = value; _scrollY = value * 56; Relayout(); } }
     public bool Snapping => _snap.Enabled;
 
     public void SnapIntoView()
