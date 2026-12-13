@@ -230,7 +230,7 @@ harkdesktop.py tap <pc> <x> <y>                 # coordinate (aakhri raasta)
 harkdesktop.py type <pc> [--ref @e3] [--append] [--window <title>] <text...>
 harkdesktop.py key <pc> ctrl+s                  # enter, esc, alt+tab...
 harkdesktop.py scroll <pc> [up|down] [--ref @e3]
-harkdesktop.py screenshot <pc> <outfile> [--window <title>]  # JPEG 960px
+harkdesktop.py screenshot <pc> <outfile> [--window <title>]  # sirf usi tab/khidki ki, chhoti (800px) tez; --full = badi
 harkdesktop.py open <pc> [--background] <app-naam...>
 harkdesktop.py ls <pc> [path]                   # folder suchi
 harkdesktop.py shell <pc> <command...> [--cmd] [--timeout ms]
@@ -397,7 +397,9 @@ me bhi `[document] "(khaali editor)" type` ref aata hai.
 
 **Naye command:**
 ```bash
-python3 helper/harkdesktop.py screenshot <pc> desk.jpg --desktop       # poora desktop (saare monitor)
+python3 helper/harkdesktop.py screenshot <pc> desk.jpg --desktop       # poora desktop, chhoti (1280px) tez
+python3 helper/harkdesktop.py screenshot <pc> tab.jpg --window Chrome  # sirf us tab/khidki ki tasveer
+python3 helper/harkdesktop.py screenshot <pc> desk.jpg --desktop --full # badi saaf tasveer (dheemi)
 python3 helper/harkdesktop.py tile <pc> Notepad Chrome --process explorer   # barabar sajao
 python3 helper/harkdesktop.py tile <pc> Notepad Excel --keep "ChatGPT" --mode rows
 python3 helper/harkdesktop.py type <pc> --keyboard "sirf jab pattern na chale"
@@ -487,3 +489,14 @@ khulta hai. Naya zip purani jagah kholo, exe badal do; setting/jodi
 - Raftaar: screen/click ~1 second prati kadam; screenshot/shell me zyada.
 - Relay ek hi Durable Object hub hai — ghar ke istemal ke liye kaafi;
   hazaaron PC ke liye design nahi hai.
+
+**Raftaar + popup khabar + seedha raasta:** screenshot default chhoti aati
+hai (window 800px, desktop 1280px, quality 60), `--full` par badi.
+`status`/`board`/`windows` ke jawab me `alerts` aata hai — nayi
+khidki/popup aaya, khidki band hui, ya saamne wali badli to wahan dikhega;
+alert dikhe to aage badhne se pehle screen dekho. Seedha raasta
+(Tailscale/LAN, vaikalpik): PC config me `DirectPort`+`DirectBind`
+(Tailscale IP)+`DirectToken` rakho, helper me
+`HARKDESKTOP_DIRECT=http://<tailscale-ip>:<port>` aur
+`HARKDESKTOP_DIRECT_TOKEN=...` — command relay ki jagah seedha PC jayega
+(badi file/screenshot tez). Na rakho to relay hi default hai.
