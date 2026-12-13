@@ -10,10 +10,12 @@ namespace HarkDesktop;
 // Relay se aaya har command yahan chalta hai.
 // Kram: command/API pehle, tree ID-click phir, screenshot aakhiri.
 // Har action ke jawab me taazi screen + diff — alag se screen maangna nahi.
-public sealed class CommandHandler
+public sealed class CommandHandler : ICommandExecutor
 {
     private readonly Config _cfg;
-    private readonly ScreenReader _screen = new();
+    // Har agent ka apna reader: apne ref, apna diff.
+    private readonly PerAgent<ScreenReader> _screens = new(() => new ScreenReader());
+    private ScreenReader _screen => _screens.Current;
     private readonly Func<bool> _isPaused;
     private readonly Action<string> _onActivity; // tray icon rang + record
     private readonly Action<string> _onStart;    // glow + floating button on
@@ -24,7 +26,7 @@ public sealed class CommandHandler
     private static readonly HashSet<string> WriteCmds = new()
     {
         "tap", "click", "type", "key", "scroll", "open_app", "shell", "batch", "workflow",
-        "focus_window", "file_put", "file_get",
+        "focus_window", "file_put", "file_get", "tile",
     };
     private static readonly HashSet<string> ReadCmds = new()
     {
@@ -44,96 +46,73 @@ public sealed class CommandHandler
     }
 
     // Bada jawab relay me beech me girta hai (asli PC par naap: 1,369 byte ke
-    // gunaank par toot). Isliye naya helper `_pieces` bheje to har bada jawab
-    // gzip karke PC par rakho, aur sirf chhota lifafa bhejo; helper chhote
-    // tukde (`piece`, padhne wala, dobara maangna surakshit) kheenchta hai.
-    public JsonNode Execute(string cmd, JsonObject args)
-    {
-        if (cmd == "piece")
-            return BigStore.Piece(args["id"]?.GetValue<string>() ?? "",
-                args["offset"]?.GetValue<int>() ?? 0, args["len"]?.GetValue<int>() ?? 4096);
-        var pieces = args["_pieces"]?.GetValue<bool>() ?? false;
-        args.Remove("_pieces");
-        var res = ExecuteCore(cmd, args);
-        if (!pieces) return res;
-        var json = res.ToJsonString();
-        return json.Length <= BigStore.InlineLimit ? res : BigStore.Wrap(json);
-    }
+    // gunaank par toot). Naya helper `_pieces` bheje to har bada jawab gzip
+    // karke PC par rakho, sirf chhota lifafa bhejo; helper gine hue tukde
+    // (`piece` {id, seq}, har tukde ka sha256) kheenchta hai — gira tukda hi
+    // dobara. Har command apne agent ke naam se chalta hai (AsyncLocal).
+    public JsonNode Execute(string cmd, JsonObject args) =>
+        Pipeline.Execute(cmd, args, WriteCmds, ExecuteCore);
 
-    // Likhne ki lease: ek window par ek samay ek hi agent likhe (20 s, har
-    // action par taaza). Padhna sab kar sakte hain.
-    private static readonly Dictionary<IntPtr, (string Agent, DateTime Until)> WriteLease = new();
+    // Purane selftest/raaste ke liye.
+    public static void ResetLeases() => WindowLeases.Reset();
+
     [ThreadStatic] private static bool _writing;
-    public static void ResetLeases() { lock (WriteLease) WriteLease.Clear(); }
-    private static void ClaimWindow(IntPtr handle)
-    {
-        var me = Activity.Agent;
-        lock (WriteLease)
-        {
-            if (WriteLease.TryGetValue(handle, out var l) && l.Until > DateTime.Now
-                && !l.Agent.Equals(me, StringComparison.OrdinalIgnoreCase))
-                throw new CommandError("LEASE_BUSY",
-                    $"is window ki likhne ki lease \"{l.Agent}\" ke paas hai ({(int)(l.Until - DateTime.Now).TotalSeconds}s) — padh sakte ho, likhne ke liye ruko ya board dekho");
-            WriteLease[handle] = (me, DateTime.Now.AddSeconds(20));
-        }
-    }
 
-    private JsonNode ExecuteCore(string cmd, JsonObject args)
+    private static void ClaimWindow(IntPtr handle, string label) =>
+        WindowLeases.Claim((long)handle, Agents.Current, label);
+
+    // HarkDesktop ki apni khidkiyaan (panel, Pause, badge): agent inhe kabhi
+    // nahi dabata — Pause/Update malik ke liye hain.
+    public static readonly HashSet<IntPtr> OwnWindows = new();
+    public static bool IsOwnWindow(IntPtr h) { lock (OwnWindows) return OwnWindows.Contains(h); }
+
+    private JsonNode ExecuteCore(string cmd, JsonObject args, string agent)
     {
-        if (cmd == "status") return Status();
-        if (cmd == "board")
+        if (cmd == "status") return Status(agent);
+        if (cmd is "board" or "agents")
         {
             if (args["note"]?.GetValue<string>() is { Length: > 0 } note)
-                Activity.AddNote((args["_agent"]?.GetValue<string>() ?? "agent").Trim(), note);
-            return Activity.BoardJson();
+                Agents.AddNote(agent, note);
+            return Agents.BoardJson(agent);
         }
         // Agent apni soch batata hai — Pause me bhi chalta hai (sirf panel badalta hai).
-        if (cmd is "plan" or "narrate") return Plan(args);
-        if (cmd == "outcome")
-            return Outcomes.Query(args["rid"]?.GetValue<string>() ?? throw new CommandError("bad_args", "rid chahiye"));
+        if (cmd is "plan" or "narrate") return Plan(args, agent);
         if (cmd == "screenshot_chunk")
             return ShotStore.Chunk(args["shot_id"]?.GetValue<string>() ?? "", args["index"]?.GetValue<int>() ?? -1);
-        var agent = (args["_agent"]?.GetValue<string>() ?? "agent").Trim();
-        if (agent.Length > 40) agent = agent[..40];
         if (_cfg.BlockedAgents.Contains(agent, StringComparer.OrdinalIgnoreCase))
             throw new CommandError("AGENT_REVOKED", $"\"{agent}\" ka haath malik ne band kiya hai");
         if (_cfg.ReadOnly && !ReadCmds.Contains(cmd))
             throw new CommandError("READ_ONLY", "malik ne sirf-dekhna (read-only) chalu kiya hai — control band hai");
         Activity.SetAgent(agent);
-        // Duplicate-rok: wahi _rid dobara aaye to dobara mat chalao.
+        Agents.Touch(agent, cmd);
+        var wasWriting = _writing;
         _writing = WriteCmds.Contains(cmd);
-        var rid = args["_rid"]?.GetValue<string>();
-        if (rid != null && !Outcomes.ValidRid(rid)) rid = null;
-        if (rid != null && WriteCmds.Contains(cmd) && !Outcomes.TryBegin(rid, out var seen))
-            return seen;
         try
         {
-            var res = ExecuteInner(cmd, args);
-            if (rid != null && WriteCmds.Contains(cmd))
-            {
-                Outcomes.Finish(rid, res, null);
-                if (res is JsonObject o && o["outcome"] == null) o["outcome"] = "sent";
-            }
-            return res;
+            return ExecuteInner(cmd, args, agent);
         }
         catch (CommandError e)
         {
-            if (rid != null && WriteCmds.Contains(cmd)) Outcomes.Finish(rid, null, $"[{e.Code}] {e.Message}");
-            if (e.Code is "PERMISSION_TIMEOUT" or "UAC_PENDING" or "BACKGROUND_NEEDS_FOREGROUND" or "WRONG_WINDOW")
-                OnNotify?.Invoke("Agent atka: " + e.Message, true);
+            if (e.Code is "PERMISSION_TIMEOUT" or "UAC_PENDING" or "BACKGROUND_NEEDS_FOREGROUND" or "WRONG_WINDOW" or "FOCUS_FAILED")
+                OnNotify?.Invoke($"{agent} atka: " + e.Message, true);
             throw;
         }
-        catch (Exception e)
-        {
-            if (rid != null && WriteCmds.Contains(cmd)) Outcomes.Finish(rid, null, e.Message);
-            throw;
-        }
+        finally { _writing = wasWriting; }
     }
 
-    private JsonNode ExecuteInner(string cmd, JsonObject args)
+    // Global Pause ya is agent ki Pause: dono "turant" — har akshar/kadam par jaancho.
+    private void CheckPaused(string agent)
     {
         if (_isPaused())
             throw new CommandError("PAUSED", "PC par Pause chalu hai — tray se Resume karo");
+        if (Agents.IsPaused(agent))
+            throw new CommandError("AGENT_PAUSED",
+                $"malik ne \"{agent}\" ko roka hai (baaki agent chal rahe hain) — panel par \"Chalao\" dabne tak ruko");
+    }
+
+    private JsonNode ExecuteInner(string cmd, JsonObject args, string agent)
+    {
+        CheckPaused(agent);
         _onActivity(cmd);
         Log.Write($"command: {cmd}");
         _onStart(cmd);
@@ -164,6 +143,7 @@ public sealed class CommandHandler
                 "file_get" => FileTransfer.Download(_cfg, args, _onActivity),
                 "ask" => AskOwner(args),
                 "file_info" => FileInfoCmd(args),
+                "tile" => Tile(args),
                 _ => throw new CommandError("unknown_cmd", $"ye command nahi hai: {cmd}"),
             };
             ok = true;
@@ -194,21 +174,32 @@ public sealed class CommandHandler
         };
     }
 
-    private JsonObject Plan(JsonObject args)
+    private JsonObject Plan(JsonObject args, string agent)
     {
         string? S(string k) => args[k]?.GetValue<string>();
-        if (args["clear"]?.GetValue<bool>() == true) Activity.Clear();
+        if (args["clear"]?.GetValue<bool>() == true) { Agents.ClearPlan(agent); Activity.Clear(); }
+        Activity.SetAgent(agent);
         Activity.SetPlan(S("goal"), S("doing"), S("not_doing"), S("next"), S("using"));
         if (args["done"]?.GetValue<bool>() == true)
-            OnNotify?.Invoke("Kaam khatam: " + (S("doing") ?? Activity.Goal), false);
+            OnNotify?.Invoke($"{agent}: kaam khatam — " + (S("doing") ?? Agents.Get(agent)?.Goal ?? ""), false);
         if (args["stuck"]?.GetValue<bool>() == true)
-            OnNotify?.Invoke("Agent atka: " + (S("not_doing") ?? S("doing") ?? ""), true);
-        return new JsonObject { ["ok"] = true, ["note"] = "panel par dikh raha hai" };
+            OnNotify?.Invoke($"{agent} atka: " + (S("not_doing") ?? S("doing") ?? ""), true);
+        return new JsonObject
+        {
+            ["ok"] = true,
+            ["agent"] = agent,
+            ["note"] = $"panel par \"{agent}\" ke apne hisse me dikh raha hai",
+        };
     }
 
-    private JsonObject Status() => new()
+    private JsonObject Status(string agent) => new()
     {
         ["name"] = _cfg.Name,
+        ["agent"] = agent,
+        ["agent_paused"] = Agents.IsPaused(agent),
+        ["agents_active"] = Agents.Active().Count,
+        ["features"] = new JsonArray("pieces-v2", "parallel", "leases", "board", "agent-pause",
+            "verified-focus", "verified-type", "ocr-verify", "uwp-inner", "tile", "desktop-shot"),
         ["kind"] = "desktop",
         ["os"] = Environment.OSVersion.VersionString,
         ["paused"] = _isPaused(),
@@ -241,34 +232,56 @@ public sealed class CommandHandler
             var fg = Native.GetForegroundWindow();
             var (_, fgProc) = Native.WindowProcess(fg);
             Activity.SetTarget(fg, fgProc, Native.WindowTitle(fg));
-            if (_writing) ClaimWindow(fg);
+            if (_writing) { GuardOwn(fg); ClaimWindow(fg, Native.WindowTitle(fg)); }
             return (_screen.Capture(), false);
         }
-        var match = Native.VisibleWindows().FirstOrDefault(w =>
-            (title == null || w.Title.Contains(title, StringComparison.OrdinalIgnoreCase)) &&
-            (process == null || w.Process.Equals(process, StringComparison.OrdinalIgnoreCase)));
-        if (match == null)
-            throw new CommandError("not_found",
-                "is naam ki window nahi mili — windows suchi dekho");
+        var match = FindWindow(title, process);
         Activity.SetTarget(match.Handle, match.Process, match.Title);
-        if (_writing) ClaimWindow(match.Handle);
+        if (_writing) { GuardOwn(match.Handle); ClaimWindow(match.Handle, match.Title); }
         var snap = _screen.CaptureWindow(match.Handle);
         return (snap, match.Handle != Native.GetForegroundWindow());
     }
 
+    private static void GuardOwn(IntPtr h)
+    {
+        if (IsOwnWindow(h))
+            throw new CommandError("GUARD_BLOCKED",
+                "ye HarkDesktop ka apna panel/Pause hai — Pause/Update malik ke liye hain, agent inhe nahi dabata");
+    }
+
+    // Window naam/process se. Na mile to saaf error + abhi ki suchi (parallel
+    // me koi window band ho jaye to agent suchi dekh kar aage badhe).
+    private static Native.WindowInfo FindWindow(string? title, string? process)
+    {
+        var all = Native.VisibleWindows();
+        var match = all.FirstOrDefault(w =>
+            (title == null || w.Title.Contains(title, StringComparison.OrdinalIgnoreCase)) &&
+            (process == null || w.Process.Equals(process, StringComparison.OrdinalIgnoreCase)));
+        if (match != null) return match;
+        throw new CommandError("not_found",
+            "is naam ki window nahi mili (shayad band ho gayi) — neeche abhi ki suchi hai, usse aage badho",
+            new JsonObject
+            {
+                ["windows"] = new JsonArray(all.Take(40).Select(w => (JsonNode)new JsonObject
+                    { ["title"] = w.Title, ["process"] = w.Process }).ToArray()),
+            });
+    }
+
     // Mouse/keyboard ka raasta: sirf malik ki ijazat se (panel par Haan/Na).
-    // Ijazat mili to window saamne, aur pakka kiya ki sach me saamne aayi.
+    // Ijazat mili to window saamne, aur JAANCH ke baad hi "saamne aayi".
     private void GainForeground(ScreenReader.Snapshot snap, string what, JsonObject args)
     {
         if (!(args["allow_foreground"]?.GetValue<bool>() ?? false)) NeedForeground(what);
-        var agent = args["_agent"]?.GetValue<string>() ?? "agent";
+        var agent = Agents.Current;
         Activity.SetPlan(null, null, $"Ijazat ka intezaar: {what}", null, null);
         if (!Permission.Request($"{what} — iske liye \"{snap.Title}\" ko kuch pal saamne laana hoga aur asli mouse/keyboard chalega.", agent))
             throw new CommandError("PERMISSION_DENIED", "malik ne mana kiya — kuch nahi chhua");
-        Native.SetForegroundWindow(snap.Handle);
-        Thread.Sleep(350);
-        if (Native.GetForegroundWindow() != snap.Handle)
-            throw new CommandError("FOCUS_FAILED", $"\"{snap.Title}\" saamne nahi aayi (Windows ne roka) — kuch type/click nahi kiya");
+        if (!FocusGuard.Bring(snap.Handle))
+        {
+            var fg = Native.GetForegroundWindow();
+            throw new CommandError("FOCUS_FAILED",
+                $"\"{snap.Title}\" saamne nahi aayi (Windows ne roka; abhi saamne \"{Native.WindowTitle(fg)}\" hai) — kuch type/click nahi kiya");
+        }
     }
 
     private JsonObject FileInfoCmd(JsonObject args)
@@ -282,7 +295,7 @@ public sealed class CommandHandler
     private JsonObject AskOwner(JsonObject args)
     {
         var q = args["question"]?.GetValue<string>() ?? throw new CommandError("bad_args", "question chahiye");
-        var yes = Permission.Request(q.Length > 200 ? q[..200] : q, args["_agent"]?.GetValue<string>() ?? "agent");
+        var yes = Permission.Request(q.Length > 200 ? q[..200] : q, Agents.Current);
         return new JsonObject { ["answer"] = yes ? "haan" : "na" };
     }
 
@@ -302,10 +315,12 @@ public sealed class CommandHandler
         var (snap, background) = CaptureTarget(args);
         var json = _screen.ScreenJson(snap);
         json["background"] = background;
-        // Teesra raasta apne aap: UIA khaali ho to PC par hi screen nichod kar
-        // text-naksha (tasveer nahi). Screenshot sabse aakhir me.
-        if (snap.Lines.Count == 0 && !(args["no_map"]?.GetValue<bool>() ?? false))
+        // Teesra raasta apne aap: dhacha khaali YA bahut chhota (sirf frame:
+        // Minimize/Close/System) ho to PC par hi OCR naksha bhi. Screenshot aakhir me.
+        var tiny = snap.Lines.Count == 0 || TreeHeuristics.IsTiny(snap.Lines, snap.Title);
+        if (tiny && !(args["no_map"]?.GetValue<bool>() ?? false))
         {
+            json["tree_tiny"] = snap.Lines.Count > 0;
             try { json["map"] = ScreenMap.Map(snap.Handle); }
             catch (CommandError e) { json["map_error"] = $"[{e.Code}] {e.Message}"; }
         }
@@ -316,16 +331,7 @@ public sealed class CommandHandler
     {
         IntPtr handle;
         if (args["window"] == null && args["process"] == null) handle = Native.GetForegroundWindow();
-        else
-        {
-            var title = args["window"]?.GetValue<string>();
-            var process = args["process"]?.GetValue<string>();
-            var match = Native.VisibleWindows().FirstOrDefault(w =>
-                (title == null || w.Title.Contains(title, StringComparison.OrdinalIgnoreCase)) &&
-                (process == null || w.Process.Equals(process, StringComparison.OrdinalIgnoreCase)))
-                ?? throw new CommandError("not_found", "is naam ki window nahi mili — windows suchi dekho");
-            handle = match.Handle;
-        }
+        else handle = FindWindow(args["window"]?.GetValue<string>(), args["process"]?.GetValue<string>()).Handle;
         var (_, proc) = Native.WindowProcess(handle);
         if (Guard.IsBlocked(proc, Native.WindowTitle(handle)) || Guard.IsUac(proc))
             throw new CommandError("GUARD_BLOCKED", "is window ka naksha nahi banega (suraksha rok)");
@@ -361,12 +367,18 @@ public sealed class CommandHandler
         AutomationElement? el = null;
         if (args["ref"]?.GetValue<string>() is string mapRef && ScreenMap.IsMapRef(mapRef))
         {
-            var b = ScreenMap.Resolve(mapRef);
+            // OCR/Win32 ref: click se pehle jagah ki dobara jaanch (window hili?
+            // naksha purana? us jagah ab wahi cheez hai?). Na mile to taaza naksha
+            // ke saath saaf error — andha click kabhi nahi.
+            var item = ScreenMap.Verify(mapRef, snap.Handle);
+            var b = item.Bounds;
             var mx = b.Left + b.Width / 2; var my = b.Top + b.Height / 2;
             Glide(mx, my, Math.Max(8, Math.Min(b.Width, b.Height)));
-            return PointerClick(snap, background, mx, my, args["right"]?.GetValue<bool>() ?? false, $"{mapRef} par click", args);
+            var res = PointerClick(snap, background, mx, my, args["right"]?.GetValue<bool>() ?? false, $"{mapRef} (\"{item.Text}\") par click", args);
+            res["verified_target"] = item.How;
+            return res;
         }
-        if (args["ref"]?.GetValue<string>() is string refName) el = _screen.ResolveRef(refName);
+        if (args["ref"]?.GetValue<string>() is string refName) el = _screen.ResolveRef(refName, snap.Handle);
         else if (args["text"]?.GetValue<string>() is string text)
         {
             el = _screen.FindByText(snap, text)
@@ -404,6 +416,9 @@ public sealed class CommandHandler
         {
             var x = args["x"]!.GetValue<int>();
             var y = args["y"]!.GetValue<int>();
+            // Coordinate bhi usi window ke andar hona chahiye.
+            if (Native.GetWindowRectPublic(snap.Handle, out var wr) && !wr.Contains(x, y))
+                throw new CommandError("OUT_OF_WINDOW", $"({x},{y}) \"{snap.Title}\" ke bahar hai — click nahi kiya");
             Glide(x, y);
             return PointerClick(snap, background, x, y, right, "coordinate click", args);
         }
@@ -424,12 +439,17 @@ public sealed class CommandHandler
         Log.Write($"posted click nahi chala: {why}");
         if (background || !(args["allow_foreground"]?.GetValue<bool>() ?? false))
             GainForeground(snap, what + $" ({why})", args);
-        else if (!Permission.Request($"{what} — asli mouse chalega ({why}).", args["_agent"]?.GetValue<string>() ?? "agent"))
+        else if (!Permission.Request($"{what} — asli mouse chalega ({why}).", Agents.Current))
             throw new CommandError("PERMISSION_DENIED", "malik ne mana kiya — kuch nahi chhua");
-        if (Native.GetForegroundWindow() != snap.Handle)
-            throw new CommandError("WRONG_WINDOW", "click se pehle window badal gayi — click nahi kiya");
-        _onMarker(x, y, false);
-        Input.Click(x, y, right);
+        // Asli mouse: ek samay ek agent (InputGate), aur theek click se pehle jaanch.
+        lock (InputGate.Lock)
+        {
+            CheckPaused(Agents.Current);
+            if (Native.GetForegroundWindow() != snap.Handle)
+                throw new CommandError("WRONG_WINDOW", "click se pehle window badal gayi — click nahi kiya");
+            _onMarker(x, y, false);
+            Input.Click(x, y, right);
+        }
         return AfterAction($"{what} ho gaya (asli mouse, ijazat se; cursor wapas rakha)", snap.Handle);
     }
 
@@ -450,25 +470,38 @@ public sealed class CommandHandler
         return false;
     }
 
+    // Type: sabse surakshit raasta value-set (pattern) hai — focus nahi chahiye,
+    // parallel agent me akshar nahi bigadte. Ref na diya ho aur window me ek hi
+    // editor ho to wahi chuno. Keyboard sirf aakhri raasta: ek samay ek agent
+    // (InputGate), HAR akshar se pehle window ki jaanch, aur baad me padh kar
+    // milaan — "type ho gaya" tabhi jab sach me dikha.
     private JsonObject Type(JsonObject args)
     {
         var text = args["text"]?.GetValue<string>()
             ?? throw new CommandError("bad_args", "type ke liye text chahiye");
         var append = args["append"]?.GetValue<bool>() ?? false;
+        var agent = Agents.Current;
         var (snap, background) = CaptureTarget(args);
         EnsureUsable(snap);
         AutomationElement? el = null;
         if (args["ref"]?.GetValue<string>() is string mapRef && ScreenMap.IsMapRef(mapRef))
         {
-            var b = ScreenMap.Resolve(mapRef);
+            var item = ScreenMap.Verify(mapRef, snap.Handle);
+            var b = item.Bounds;
             if (background) { GainForeground(snap, $"{mapRef} me type", args); background = false; }
             Glide(b.Left + b.Width / 2, b.Top + b.Height / 2);
-            var (posted, _) = BackgroundInput.Click(snap.Handle, b.Left + b.Width / 2, b.Top + b.Height / 2, false);
-            if (!posted) Input.Click(b.Left + b.Width / 2, b.Top + b.Height / 2);
+            lock (InputGate.Lock)
+            {
+                if (Native.GetForegroundWindow() != snap.Handle)
+                    throw new CommandError("WRONG_WINDOW", "type se pehle window badal gayi — kuch nahi likha");
+                var (posted, _) = BackgroundInput.Click(snap.Handle, b.Left + b.Width / 2, b.Top + b.Height / 2, false);
+                if (!posted) Input.Click(b.Left + b.Width / 2, b.Top + b.Height / 2);
+            }
             Thread.Sleep(120);
-            args.Remove("ref");
         }
-        else if (args["ref"]?.GetValue<string>() is string refName) el = _screen.ResolveRef(refName);
+        else if (args["ref"]?.GetValue<string>() is string refName) el = _screen.ResolveRef(refName, snap.Handle);
+        else if (!(args["keyboard"]?.GetValue<bool>() ?? false))
+            el = _screen.SingleEditor(snap); // ref nahi, par ek hi editor: value-set
         if (el != null)
         {
             var isPassword = false;
@@ -484,20 +517,33 @@ public sealed class CommandHandler
                 {
                     var current = append ? value.Value.ValueOrDefault ?? "" : "";
                     var fgBefore = Native.GetForegroundWindow();
+                    CheckPaused(agent);
                     value.SetValue(current + text);
                     if (background && Native.GetForegroundWindow() != fgBefore)
                         FocusGuard.Restore(fgBefore);
                     if (!background) MarkType(el);
-                    return AfterAction("type ho gaya (value set)", snap.Handle);
+                    var after = ScreenReader.ReadValue(el);
+                    var okv = after != null && after.Contains(text, StringComparison.Ordinal);
+                    var res = AfterAction(okv ? "type ho gaya (value set, padh kar pakka)" :
+                        "type bheja (value set) — PAR padh kar mel NAHI khaya, screen dekho", snap.Handle);
+                    res["verified"] = after == null ? null : okv;
+                    res["method"] = "value";
+                    return res;
                 }
             }
+            catch (CommandError) { throw; }
             catch { }
             if (background) { GainForeground(snap, "is field me type", args); background = false; }
             try { el.Focus(); } catch { }
             Thread.Sleep(120);
             if (!append)
             {
-                Input.PressCombo("ctrl+a");
+                lock (InputGate.Lock)
+                {
+                    if (Native.GetForegroundWindow() != snap.Handle)
+                        throw new CommandError("WRONG_WINDOW", "type se pehle window badal gayi — kuch nahi likha");
+                    Input.PressCombo("ctrl+a");
+                }
                 Thread.Sleep(60);
             }
             MarkType(el);
@@ -507,23 +553,46 @@ public sealed class CommandHandler
             if (background) { GainForeground(snap, "type (ref ke bina keyboard hi raasta hai)", args); background = false; }
             MarkType(null);
         }
-        // Khidki pakki: har chhote tukde se pehle jaancho ki wahi window saamne hai.
-        // Galat window me ek akshar bhi nahi.
-        var typed = 0;
-        foreach (var piece in Chunk(text, 16))
+        var typed = KeyboardType(snap.Handle, text, agent);
+        // Baad me padh kar milaan (jahan app padhne de).
+        var seen = el != null ? ScreenReader.ReadValue(el) : _screen.FocusedText(snap.Handle);
+        bool? verified = seen == null ? null : seen.Contains(text, StringComparison.Ordinal);
+        var note = verified switch
         {
-            if (Native.GetForegroundWindow() != snap.Handle)
-                throw new CommandError("WRONG_WINDOW",
-                    $"type ke beech window badal gayi — {typed}/{text.Length} akshar hi gaye, baaki roke");
-            Input.TypeText(piece);
-            typed += piece.Length;
-        }
-        return AfterAction("type ho gaya", snap.Handle);
+            true => "type ho gaya (keyboard, har akshar par window jaanchi, padh kar pakka)",
+            false => "type bheja (keyboard) — PAR padh kar mel NAHI khaya; dobara mat bhejo, pehle screen dekho",
+            _ => "type bheja (keyboard, har akshar par window jaanchi); app ne padhne nahi diya — screen se pakka karo",
+        };
+        var result = AfterAction(note, snap.Handle);
+        result["typed_chars"] = typed;
+        result["verified"] = verified;
+        result["method"] = "keyboard";
+        if (verified == false && seen != null) result["seen_tail"] = seen.Length > 80 ? seen[^80..] : seen;
+        return result;
     }
 
-    private static IEnumerable<string> Chunk(string s, int n)
+    // Keyboard: ek samay ek agent. Har akshar se pehle: Pause? wahi window saamne?
+    // Galat window me ek bhi akshar nahi.
+    private int KeyboardType(IntPtr target, string text, string agent)
     {
-        for (var i = 0; i < s.Length; i += n) yield return s.Substring(i, Math.Min(n, s.Length - i));
+        var typed = 0;
+        lock (InputGate.Lock)
+        {
+            foreach (var rune in text.EnumerateRunes())
+            {
+                try { CheckPaused(agent); }
+                catch (CommandError e)
+                {
+                    throw new CommandError(e.Code, $"{e.Message} — {typed}/{text.Length} akshar hi gaye, baaki roke");
+                }
+                if (Native.GetForegroundWindow() != target)
+                    throw new CommandError("WRONG_WINDOW",
+                        $"type ke beech window badal gayi (abhi saamne \"{Native.WindowTitle(Native.GetForegroundWindow())}\") — {typed}/{text.Length} akshar hi gaye, baaki roke");
+                Input.TypeText(rune.ToString());
+                typed += rune.Utf16SequenceLength;
+            }
+        }
+        return typed;
     }
 
     // Type ka nishaan: caret mile to wahan, warna element ke beech me,
@@ -558,16 +627,17 @@ public sealed class CommandHandler
             throw new CommandError("LOCKED", "PC lock hai");
         // Key hamesha saamne wali window ko jati hai; background window
         // naam di ho aur ijazat na ho to saaf mana karo.
-        if (args["window"] != null || args["process"] != null)
+        var (snap, background) = CaptureTarget(args);
+        EnsureUsable(snap);
+        if (background) GainForeground(snap, $"key \"{keys}\"", args);
+        lock (InputGate.Lock)
         {
-            var (snap, background) = CaptureTarget(args);
-            EnsureUsable(snap);
-            if (background) GainForeground(snap, $"key \"{keys}\"", args);
+            CheckPaused(Agents.Current);
             if (Native.GetForegroundWindow() != snap.Handle)
                 throw new CommandError("WRONG_WINDOW", "key se pehle window badal gayi — key nahi dabayi");
+            Input.PressCombo(keys);
         }
-        Input.PressCombo(keys);
-        return AfterAction($"key dab gayi: {keys}");
+        return AfterAction($"key dab gayi: {keys}", snap.Handle);
     }
 
     private JsonObject Scroll(JsonObject args)
@@ -579,9 +649,14 @@ public sealed class CommandHandler
         int x, y;
         if (args["ref"]?.GetValue<string>() is string refName)
         {
-            var rect = _screen.ResolveRef(refName).BoundingRectangle;
+            var rect = _screen.ResolveRef(refName, snap.Handle).BoundingRectangle;
             x = (int)(rect.Left + rect.Width / 2);
             y = (int)(rect.Top + rect.Height / 2);
+        }
+        else if (Native.GetWindowRectPublic(snap.Handle, out var wr))
+        {
+            x = wr.Left + wr.Width / 2;
+            y = wr.Top + wr.Height / 2;
         }
         else
         {
@@ -593,68 +668,105 @@ public sealed class CommandHandler
         {
             "up" => 600, "down" => -600, _ => -600,
         };
-        _onMarker(x, y, false);
-        Input.Wheel(x, y, delta);
+        lock (InputGate.Lock)
+        {
+            CheckPaused(Agents.Current);
+            if (Native.GetForegroundWindow() != snap.Handle)
+                throw new CommandError("WRONG_WINDOW", "scroll se pehle window badal gayi — scroll nahi kiya");
+            _onMarker(x, y, false);
+            Input.Wheel(x, y, delta);
+        }
         return AfterAction($"scroll {direction} ho gaya", snap.Handle);
     }
 
+    // Tasveer: window (background bhi) ya poora desktop (saare monitor).
+    // Naya helper (`_pieces`) ho to poori tasveer ek jawab me — gine hue tukde
+    // BigStore sambhalta hai. Tasveer chhoti karke "jugaad" nahi.
     private JsonObject Screenshot(JsonObject args)
     {
-        var (snap, background) = CaptureTarget(args); // guard/UAC jaanch yahi se
-        EnsureUsable(snap);
+        var desktop = args["desktop"]?.GetValue<bool>() ?? false;
         Bitmap bitmap;
         Rectangle bounds;
-        if (background)
+        var background = false;
+        var title = "Desktop";
+        if (desktop)
         {
-            // Background window ki tasveer bina saamne laye.
-            if (Native.IsIconic(snap.Handle))
-                throw new CommandError("window_minimized",
-                    "window minimized hai — background tasveer nahi banegi, pehle focus_window se saamne lao");
-            bitmap = Native.PrintWindowBitmap(snap.Handle)
-                ?? throw new CommandError("screenshot_failed",
-                    "background window ki tasveer nahi bani (kuch app dete nahi) — window saamne laakar screenshot lo");
-            bounds = new Rectangle(0, 0, bitmap.Width, bitmap.Height);
-        }
-        else
-        {
-            bounds = System.Windows.Forms.Screen.PrimaryScreen!.Bounds;
+            if (Native.IsLocked()) throw new CommandError("LOCKED", "PC lock hai");
+            bounds = SystemInformation.VirtualScreen;
             bitmap = new Bitmap(bounds.Width, bounds.Height);
             using var g = Graphics.FromImage(bitmap);
             g.CopyFromScreen(bounds.Location, Point.Empty, bounds.Size);
+            // Suraksha: guarded (banking/password) window ke hisse kaale.
+            foreach (var gw in Native.VisibleWindows().Where(x => Guard.IsBlocked(x.Process, x.Title) || Guard.IsUac(x.Process)))
+                if (Native.GetWindowRectPublic(gw.Handle, out var r))
+                    g.FillRectangle(Brushes.Black, r.Left - bounds.Left, r.Top - bounds.Top, r.Width, r.Height);
+        }
+        else
+        {
+            var (snap, bg) = CaptureTarget(args); // guard/UAC jaanch yahi se
+            EnsureUsable(snap);
+            background = bg;
+            title = snap.Title;
+            if (background)
+            {
+                if (Native.IsIconic(snap.Handle))
+                    throw new CommandError("window_minimized",
+                        "window minimized hai — background tasveer nahi banegi, pehle focus_window se saamne lao");
+                bitmap = Native.PrintWindowBitmap(snap.Handle)
+                    ?? throw new CommandError("screenshot_failed",
+                        "background window ki tasveer nahi bani (kuch app dete nahi) — window saamne laakar screenshot lo");
+                bounds = new Rectangle(0, 0, bitmap.Width, bitmap.Height);
+            }
+            else
+            {
+                bounds = System.Windows.Forms.Screen.PrimaryScreen!.Bounds;
+                bitmap = new Bitmap(bounds.Width, bounds.Height);
+                using var g = Graphics.FromImage(bitmap);
+                g.CopyFromScreen(bounds.Location, Point.Empty, bounds.Size);
+            }
         }
         using var owned = bitmap;
-        // Chhoti tasveer = jawab beech me tootta nahi, raftaar bhi tez.
-        var maxW = Math.Clamp(args["max_width"]?.GetValue<int>() ?? 800, 320, 1600);
+        var bigOk = args["_big_ok"]?.GetValue<bool>() ?? false;
+        var maxW = Math.Clamp(args["max_width"]?.GetValue<int>() ?? (desktop ? 1600 : 800), 320, 3840);
         var scale = Math.Min(1.0, (double)maxW / bounds.Width);
-        var w = (int)(bounds.Width * scale);
-        var h = (int)(bounds.Height * scale);
+        var w = Math.Max(1, (int)(bounds.Width * scale));
+        var h = Math.Max(1, (int)(bounds.Height * scale));
         using var small = new Bitmap(bitmap, w, h);
         using var ms = new MemoryStream();
         var encoder = ImageCodecInfo.GetImageEncoders()
             .First(c => c.FormatID == ImageFormat.Jpeg.Guid);
         using var encoderParams = new EncoderParameters(1);
         encoderParams.Param[0] = new EncoderParameter(
-            System.Drawing.Imaging.Encoder.Quality, (long)Math.Clamp(args["quality"]?.GetValue<int>() ?? 60, 30, 90));
+            System.Drawing.Imaging.Encoder.Quality, (long)Math.Clamp(args["quality"]?.GetValue<int>() ?? 70, 30, 95));
         small.Save(ms, encoder, encoderParams);
         var bytes = ms.ToArray();
-        // Tukdon me: jawab chhota rehta hai, beech me tootta nahi.
-        var shotId = ShotStore.Put(bytes);
-        var first = ShotStore.Chunk(shotId, 0);
-        return new JsonObject
+        var res = new JsonObject
         {
             ["format"] = "jpeg",
-            ["shot_id"] = shotId,
-            ["chunks"] = ShotStore.Chunks(bytes.Length),
             ["bytes"] = bytes.Length,
-            ["sha256"] = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)).ToLowerInvariant(),
-            ["base64"] = first["base64"]!.GetValue<string>(), // sirf pehla tukda
+            ["sha256"] = BigStore.Hex(System.Security.Cryptography.SHA256.HashData(bytes)),
             ["width"] = w,
             ["height"] = h,
             ["screen_width"] = bounds.Width,
             ["screen_height"] = bounds.Height,
-            ["window"] = snap.Title,
+            ["origin_x"] = desktop ? bounds.Left : 0,
+            ["origin_y"] = desktop ? bounds.Top : 0,
+            ["window"] = title,
+            ["desktop"] = desktop,
             ["background"] = background,
         };
+        if (bigOk)
+        {
+            res["chunks"] = 1;
+            res["base64"] = Convert.ToBase64String(bytes); // poori; transport tukde karta hai
+            return res;
+        }
+        // Purana helper: tasveer PC par, pehla tukda jawab me, baaki screenshot_chunk se.
+        var shotId = ShotStore.Put(bytes);
+        res["shot_id"] = shotId;
+        res["chunks"] = ShotStore.Chunks(bytes.Length);
+        res["base64"] = ShotStore.Chunk(shotId, 0)["base64"]!.GetValue<string>();
+        return res;
     }
 
     private JsonObject OpenApp(JsonObject args)
@@ -667,13 +779,22 @@ public sealed class CommandHandler
         Activity.SetTargetText(Activity.KindOf(Path.GetFileNameWithoutExtension(name)), "khol raha: " + name);
         if (background)
         {
-            var (stayed, restored, win) = QuietLaunch.Launch(name);
-            var res = AfterAction(stayed
-                ? (restored ? $"{name} khula; usne focus chheena tha, peeche bhej kar aapki window wapas ki" : $"{name} background me khula, aapka focus nahi hila")
-                : $"{name} khula par focus wapas nahi la paya — app ne zabardasti saamne aaya");
-            res["background"] = stayed;
-            res["focus_restored"] = restored;
-            if (win != IntPtr.Zero) res["new_window"] = Native.WindowTitle(win);
+            // Seedha CreateProcess (SW_SHOWNOACTIVATE) — Explorer ke raaste nahi,
+            // jo file kholne par app ko focus chheenne ki chhoot deta tha.
+            // Phir bhi koi app saamne aaye to turant malik ki window wapas,
+            // aur jawab me imaandaari se: chheena tha ya nahi, kitni der.
+            var r = QuietLaunch.Launch(name);
+            var note = r.Stolen
+                ? (r.Restored ? $"{name} khula; usne {r.StolenMs} ms ke liye focus chheena tha — turant wapas kiya, aapki window saamne hai"
+                              : $"{name} khula par usne focus chheen liya aur wapas nahi aaya — background=false")
+                : $"{name} background me khula, aapka focus ek pal bhi nahi hila";
+            var res = AfterAction(note);
+            res["background"] = r.StayedBack;
+            res["focus_stolen"] = r.Stolen;
+            res["focus_stolen_ms"] = r.StolenMs;
+            res["focus_restored"] = r.Restored;
+            res["launch"] = r.Method;
+            if (r.NewWindow != IntPtr.Zero) res["new_window"] = Native.WindowTitle(r.NewWindow);
             return res;
         }
         try
@@ -685,9 +806,7 @@ public sealed class CommandHandler
             throw new CommandError("open_failed", $"\"{name}\" nahi khula: {e.Message}");
         }
         Thread.Sleep(1200);
-        return AfterAction(background
-            ? $"app background me kholne ko kaha: {name} (window focus chhine to app ki marzi hai)"
-            : $"app kholne ko kaha: {name}");
+        return AfterAction($"app kholne ko kaha: {name}");
     }
 
     private JsonObject ListFiles(JsonObject args)
@@ -845,23 +964,17 @@ public sealed class CommandHandler
                         continue;
                     }
                 }
+                if (stepArgs["_agent"] == null) stepArgs["_agent"] = Agents.Current;
                 var result = Execute(stepCmd, stepArgs);
-                // Beech ke kadamon ki poori screen nahi bhejte — token bachat.
+                // Har kadam ka POORA nateeja (padhne wale kadam ka asal data bhi).
+                // Bada ho to transport gine hue tukdon me laata hai.
                 var summary = new JsonObject { ["step"] = i, ["cmd"] = stepCmd, ["ok"] = true };
                 if (result is JsonObject obj)
                 {
-                    if (obj["note"] != null) summary["note"] = obj["note"]!.DeepClone();
-                    if (obj["matched"] != null) summary["matched"] = obj["matched"]!.DeepClone();
-                    if (obj["exit_code"] != null) summary["exit_code"] = obj["exit_code"]!.DeepClone();
-                    if (obj["stdout"] != null) summary["stdout"] = obj["stdout"]!.DeepClone();
-                    if (obj["stderr"] != null) summary["stderr"] = obj["stderr"]!.DeepClone();
-                    if (i == steps.Count - 1 && obj["lines"] != null)
-                    {
-                        summary["window"] = obj["window"]?.DeepClone();
-                        summary["lines"] = obj["lines"]!.DeepClone();
-                        summary["diff"] = obj["diff"]?.DeepClone();
-                    }
+                    foreach (var k in new[] { "note", "matched", "exit_code", "verified" })
+                        if (obj[k] != null) summary[k] = obj[k]!.DeepClone();
                 }
+                summary["result"] = result.DeepClone();
                 results.Add(summary);
                 if (stepCmd == "wait_for" && summary["matched"]?.GetValue<bool>() == false
                     && onError == "stop")
@@ -872,11 +985,13 @@ public sealed class CommandHandler
             }
             catch (CommandError e)
             {
-                results.Add(new JsonObject
+                var fail = new JsonObject
                 {
                     ["step"] = i, ["cmd"] = stepCmd, ["ok"] = false,
                     ["code"] = e.Code, ["error"] = e.Message,
-                });
+                };
+                if (e.Data2 != null) fail["data"] = e.Data2.DeepClone();
+                results.Add(fail);
                 if (onError == "stop") { ok = false; break; }
             }
         }
@@ -898,20 +1013,85 @@ public sealed class CommandHandler
         return new JsonObject { ["windows"] = arr };
     }
 
+    // Focus: "saamne aa gayi" sirf JAANCH ke baad. Pehle bina jaanch ke ye note
+    // aata tha jabki asal saamne dusri window thi.
     private JsonObject FocusWindow(JsonObject args)
     {
-        var title = args["title"]?.GetValue<string>();
-        var process = args["process"]?.GetValue<string>();
-        var match = Native.VisibleWindows().FirstOrDefault(w =>
-            (title == null || w.Title.Contains(title, StringComparison.OrdinalIgnoreCase)) &&
-            (process == null || w.Process.Equals(process, StringComparison.OrdinalIgnoreCase)));
-        if (match == null)
-            throw new CommandError("not_found", "is naam ki window nahi mili — windows suchi dekho");
+        var match = FindWindow(args["title"]?.GetValue<string>() ?? args["window"]?.GetValue<string>(),
+            args["process"]?.GetValue<string>());
         if (Guard.IsBlocked(match.Process, match.Title))
             throw new CommandError("GUARD_BLOCKED", $"\"{match.Title}\" par haath band hai");
-        Native.SetForegroundWindow(match.Handle);
-        Thread.Sleep(400);
-        return AfterAction($"window saamne aa gayi: {match.Title}");
+        GuardOwn(match.Handle);
+        ClaimWindow(match.Handle, match.Title);
+        CheckPaused(Agents.Current);
+        if (!FocusGuard.Bring(match.Handle))
+        {
+            var fg = Native.GetForegroundWindow();
+            throw new CommandError("FOCUS_FAILED",
+                $"\"{match.Title}\" saamne nahi aayi — abhi saamne \"{Native.WindowTitle(fg)}\" hai (Windows ne roka ya malik ne dusri khidki li)",
+                new JsonObject { ["foreground"] = Native.WindowTitle(fg) });
+        }
+        var res = AfterAction($"window saamne aayi (jaanch ke baad pakka): {match.Title}", match.Handle);
+        res["verified"] = Native.GetForegroundWindow() == match.Handle;
+        return res;
+    }
+
+    // Khidkiyaan sajana: barabar aakaar, tay jagah, koi kisi ko na dhake. Malik
+    // ki khidki (keep, ya abhi saamne wali agar suchi me nahi) apni jagah rehti
+    // hai aur baaki uske bahar ki sabse badi jagah me. Focus nahi chheenta.
+    private JsonObject Tile(JsonObject args)
+    {
+        var specs = args["windows"] as JsonArray
+            ?? throw new CommandError("bad_args", "tile ke liye windows: [\"Notepad\", {\"process\":\"chrome\"}] chahiye");
+        var targets = new List<Native.WindowInfo>();
+        foreach (var sp in specs)
+        {
+            Native.WindowInfo w = sp is JsonObject o
+                ? FindWindow(o["window"]?.GetValue<string>() ?? o["title"]?.GetValue<string>(), o["process"]?.GetValue<string>())
+                : FindWindow(sp!.GetValue<string>(), null);
+            if (Guard.IsBlocked(w.Process, w.Title)) throw new CommandError("GUARD_BLOCKED", $"\"{w.Title}\" par haath band hai");
+            GuardOwn(w.Handle);
+            if (targets.All(t => t.Handle != w.Handle)) targets.Add(w);
+        }
+        if (targets.Count == 0 || targets.Count > 12) throw new CommandError("bad_args", "1..12 khidkiyaan do");
+        foreach (var t in targets) ClaimWindow(t.Handle, t.Title);
+        var fgBefore = Native.GetForegroundWindow();
+        IntPtr keep = IntPtr.Zero;
+        if (args["keep"]?.GetValue<string>() is string keepTitle)
+            keep = FindWindow(keepTitle, null).Handle;
+        else if (targets.All(t => t.Handle != fgBefore) && !IsOwnWindow(fgBefore))
+            keep = fgBefore; // malik ki chat/khidki: chhedo mat
+        Rectangle? keepRect = keep != IntPtr.Zero && Native.GetWindowRectPublic(keep, out var kr) ? kr : null;
+        var screen = System.Windows.Forms.Screen.FromHandle(keep != IntPtr.Zero ? keep : targets[0].Handle);
+        var rects = TileLayout.Compute(screen.WorkingArea, targets.Count, keepRect,
+            args["mode"]?.GetValue<string>() ?? "grid");
+        var placed = new JsonArray();
+        for (var i = 0; i < targets.Count; i++)
+        {
+            CheckPaused(Agents.Current);
+            WindowPlacer.Place(targets[i].Handle, rects[i]);
+        }
+        Thread.Sleep(250);
+        for (var i = 0; i < targets.Count; i++)
+        {
+            Native.GetWindowRectPublic(targets[i].Handle, out var now);
+            placed.Add(new JsonObject
+            {
+                ["window"] = targets[i].Title,
+                ["want"] = $"{rects[i].X},{rects[i].Y} {rects[i].Width}x{rects[i].Height}",
+                ["got"] = $"{now.X},{now.Y} {now.Width}x{now.Height}",
+                ["ok"] = Math.Abs(now.X - rects[i].X) <= 16 && Math.Abs(now.Width - rects[i].Width) <= 32,
+            });
+        }
+        var keepAfter = keep != IntPtr.Zero && Native.GetWindowRectPublic(keep, out var ka) ? ka : (Rectangle?)null;
+        return new JsonObject
+        {
+            ["tiled"] = placed,
+            ["kept"] = keep != IntPtr.Zero ? Native.WindowTitle(keep) : null,
+            ["kept_unmoved"] = keepRect == null || keepAfter == keepRect,
+            ["focus_unchanged"] = Native.GetForegroundWindow() == fgBefore,
+            ["note"] = "khidkiyaan sajai — focus nahi chheena",
+        };
     }
 
     private static string SafeName(AutomationElement el)

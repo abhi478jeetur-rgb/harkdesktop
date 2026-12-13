@@ -11,51 +11,10 @@ namespace HarkDesktop;
 public static class Activity
 {
     public sealed record ToolUse(DateTime At, string Cmd, string Detail, long Ms, bool Ok, string Agent = "");
-    // Har agent ka apna hissa: ek ka plan dusre ke upar nahi likhta.
-    public sealed class AgentBoard
-    {
-        public string Name = "", Goal = "", Doing = "", Next = "", Target = "";
-        public DateTime Last;
-    }
-    private static readonly Dictionary<string, AgentBoard> Boards = new(StringComparer.OrdinalIgnoreCase);
-    private static readonly LinkedList<(DateTime At, string Agent, string Text)> Notes = new();
-    public static List<AgentBoard> ActiveAgents(int minutes = 15)
-    {
-        lock (Gate)
-            return Boards.Values.Where(b => DateTime.Now - b.Last < TimeSpan.FromMinutes(minutes))
-                .OrderByDescending(b => b.Last).Select(b => new AgentBoard
-                { Name = b.Name, Goal = b.Goal, Doing = b.Doing, Next = b.Next, Target = b.Target, Last = b.Last }).ToList();
-    }
-    private static AgentBoard BoardOf(string agent)
-    {
-        if (!Boards.TryGetValue(agent, out var b)) Boards[agent] = b = new AgentBoard { Name = agent };
-        b.Last = DateTime.Now;
-        return b;
-    }
-    public static void AddNote(string agent, string text)
-    {
-        lock (Gate)
-        {
-            Notes.AddLast((DateTime.Now, agent, Clip(text, 400)));
-            while (Notes.Count > 30) Notes.RemoveFirst();
-        }
-        Changed?.Invoke();
-    }
-    public static System.Text.Json.Nodes.JsonObject BoardJson()
-    {
-        var agents = new System.Text.Json.Nodes.JsonArray();
-        foreach (var b in ActiveAgents(60))
-            agents.Add(new System.Text.Json.Nodes.JsonObject
-            {
-                ["agent"] = b.Name, ["goal"] = b.Goal, ["doing"] = b.Doing, ["next"] = b.Next,
-                ["window"] = b.Target, ["seconds_ago"] = (int)(DateTime.Now - b.Last).TotalSeconds,
-            });
-        var notes = new System.Text.Json.Nodes.JsonArray();
-        lock (Gate)
-            foreach (var n in Notes)
-                notes.Add($"[{n.At:HH:mm:ss}] {n.Agent}: {n.Text}");
-        return new System.Text.Json.Nodes.JsonObject { ["agents"] = agents, ["notes"] = notes };
-    }
+    // Har agent ka apna hissa ab Agents (Core) me hai — yahan sirf panel ke liye.
+    public static List<Agents.State> ActiveAgents(int minutes = 15) => Agents.Active(minutes);
+    public static void AddNote(string agent, string text) => Agents.AddNote(agent, text);
+    public static System.Text.Json.Nodes.JsonObject BoardJson() => Agents.BoardJson();
 
     private static readonly object Gate = new();
     private static readonly LinkedList<ToolUse> Tools = new();
@@ -69,7 +28,6 @@ public static class Activity
     public static string Agent { get; private set; } = "";
     public static void SetAgent(string agent)
     {
-        lock (Gate) BoardOf(agent);
         if (agent == Agent) return;
         Agent = agent;
         Changed?.Invoke();
@@ -92,14 +50,9 @@ public static class Activity
             if (next != null) Next = Clip(next, 260);
             if (usingWhat != null) Using = Clip(usingWhat, 120);
             LastUpdate = DateTime.Now;
-            if (Agent.Length > 0)
-            {
-                var b = BoardOf(Agent);
-                if (goal != null) b.Goal = Goal;
-                if (doing != null) b.Doing = Doing;
-                if (next != null) b.Next = Next;
-            }
         }
+        // Isi command ke agent ke apne hisse me (dusre agent ke upar nahi).
+        Agents.SetPlan(Agents.Current, goal, doing, notDoing, next, usingWhat);
         Changed?.Invoke();
     }
 
@@ -113,8 +66,8 @@ public static class Activity
             var t = Clip(title, 60);
             TargetApp = t.Length > 0 && !t.Equals(label, StringComparison.OrdinalIgnoreCase)
                 ? $"{label} — {t}" : label;
-            if (Agent.Length > 0) BoardOf(Agent).Target = TargetApp;
         }
+        Agents.SetTarget(Agents.Current, (long)handle, TargetApp);
         Changed?.Invoke();
     }
 
@@ -126,6 +79,7 @@ public static class Activity
             TargetKind = kind;
             TargetApp = Clip(label, 80);
         }
+        Agents.SetTarget(Agents.Current, 0, TargetApp);
         Changed?.Invoke();
     }
 
@@ -134,7 +88,7 @@ public static class Activity
         lock (Gate)
         {
             // Purana upar, naya neeche (panel neeche khiskta jaata hai).
-            Tools.AddLast(new ToolUse(DateTime.Now, cmd, Clip(detail, 70), ms, ok, Agent));
+            Tools.AddLast(new ToolUse(DateTime.Now, cmd, Clip(detail, 70), ms, ok, Agents.Current));
             while (Tools.Count > MaxTools) Tools.RemoveFirst();
         }
         Changed?.Invoke();
@@ -216,6 +170,7 @@ public sealed class ActivityPanel : Form
     private Rectangle _pauseRect, _closeRect, _sizeRect, _yesRect, _leaseRect, _noRect,
         _revokeRect, _readRect, _updateRect, _minRect, _gearRect, _gripRect, _jumpRect,
         _toolsRect, _folderRect, _logRect, _unblockRect;
+    private readonly List<(Rectangle Rect, string Agent)> _agentRects = new();
     private bool _compact, _settings, _resizing;
     private int _toolScroll;               // 0 = sabse naya dikh raha (neeche chipka)
     private int _lastToolCount;
@@ -255,6 +210,7 @@ public sealed class ActivityPanel : Form
             | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
 
         Activity.Changed += () => { _dirty = true; };
+        Agents.Changed += () => { _dirty = true; };
         Permission.Changed += () => { _dirty = true; };
         _coalesce.Tick += (_, _) =>
         {
@@ -483,75 +439,101 @@ public sealed class ActivityPanel : Form
 
         if (_settings) return SettingsView(g, draw, y, inner);
 
-        // Kai agent saath ho to har ek ki apni line (apne rang ke bindu ke saath).
+        // Kai agent saath: har agent ka APNA hissa (naam, rang, lakshya, abhi,
+        // aage, kis window me, lease) + apna "Roko/Chalao" — malik ek agent ko
+        // rok sake, baaki chalte rahein.
         var agents = Activity.ActiveAgents();
-        if (agents.Count > 1)
+        _agentRects.Clear();
+        var multi = agents.Count > 1;
+        if (multi)
         {
             using var lf = new Font("Segoe UI Semibold", 7.5f);
-            using var nf = new Font("Segoe UI Semibold", 8.5f);
+            using var nf = new Font("Segoe UI Semibold", 9f);
             using var bf = new Font("Segoe UI", 8.5f);
-            var h = 26 + agents.Count * 34;
-            if (draw)
+            if (draw) TextRenderer.DrawText(g, $"AGENTS · {agents.Count} saath · har ek ka apna hissa", lf, new Point(Pad, y), Theme.Muted);
+            y += 18;
+            var leases = WindowLeases.Snapshot();
+            foreach (var a in agents)
             {
+                var rows = new List<(string Label, string Text)>();
+                if (a.Goal.Length > 0) rows.Add(("Lakshya", a.Goal));
+                rows.Add(("Abhi", a.Paused ? "Malik ne roka — Chalao dabne tak ruka" : a.Doing.Length > 0 ? a.Doing : "—"));
+                if (a.Target.Length > 0) rows.Add(("Kahaan", a.Target));
+                if (a.Next.Length > 0 && !_compact) rows.Add(("Aage", a.Next));
+                var lease = leases.FirstOrDefault(l => l.Agent.Equals(a.Name, StringComparison.OrdinalIgnoreCase));
+                if (lease.Agent != null) rows.Add(("Lease", $"{lease.Label} ({lease.SecondsLeft}s)"));
+                var h = 30 + rows.Count * 17 + 6;
                 var rect = new Rectangle(Pad, y, inner, h);
-                using var path = Theme.Rounded(rect, 10);
-                using var fill = new SolidBrush(Theme.Surface);
-                g.FillPath(fill, path);
-                TextRenderer.DrawText(g, $"AGENTS · {agents.Count} saath", lf, new Point(rect.Left + 12, rect.Top + 7), Theme.Muted);
-                var ay = rect.Top + 24;
-                foreach (var a in agents)
+                var btn = new Rectangle(rect.Right - 12 - 64, rect.Top + 6, 64, 20);
+                _agentRects.Add((btn, a.Name));
+                if (draw)
                 {
-                    using var dot = new SolidBrush(Theme.AgentColor(a.Name));
-                    g.FillEllipse(dot, rect.Left + 12, ay + 4, 8, 8);
-                    TextRenderer.DrawText(g, a.Name, nf, new Point(rect.Left + 26, ay), Theme.Text);
-                    var aWhere = a.Target.Length > 0 ? " · " + a.Target : "";
-                    TextRenderer.DrawText(g, (a.Doing.Length > 0 ? a.Doing : "—") + aWhere, bf,
-                        new Rectangle(rect.Left + 26, ay + 15, inner - 40, 16), Theme.Muted,
+                    using var path = Theme.Rounded(rect, 10);
+                    using var fill = new SolidBrush(Theme.Surface);
+                    g.FillPath(fill, path);
+                    var col = Theme.AgentColor(a.Name);
+                    using (var bar = new SolidBrush(col)) g.FillRectangle(bar, rect.Left, rect.Top + 8, 3, rect.Height - 16);
+                    using (var dot = new SolidBrush(col)) g.FillEllipse(dot, rect.Left + 12, rect.Top + 11, 8, 8);
+                    TextRenderer.DrawText(g, a.Name, nf, new Rectangle(rect.Left + 26, rect.Top + 6, inner - 120, 18), Theme.Text,
                         TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
-                    ay += 34;
+                    Pill(g, btn, a.Paused ? "Chalao" : "Roko", a.Paused ? Theme.Accent : Theme.Surface2);
+                    var ry = rect.Top + 28;
+                    foreach (var (label, text) in rows)
+                    {
+                        TextRenderer.DrawText(g, label, lf, new Point(rect.Left + 26, ry + 2), Theme.Muted);
+                        TextRenderer.DrawText(g, text, bf, new Rectangle(rect.Left + 80, ry, inner - 92, 16),
+                            label == "Abhi" && a.Paused ? Theme.Warning : Theme.Text,
+                            TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
+                        ry += 17;
+                    }
                 }
+                y += h + 6;
             }
-            y += h + 8;
+            y += 2;
         }
 
-        if (_compact)
+        if (_compact && !multi)
         {
             var line = Activity.Doing.Length > 0 ? Activity.Doing : working ? "Command chal raha hai…" : "Taiyaar";
             y = Section(g, draw, y, inner, "ABHI", line, Theme.Text, Theme.Accent);
             return y + 4;
         }
 
-        if (Activity.Goal.Length > 0)
-            y = Section(g, draw, y, inner, "LAKSHYA", Activity.Goal, Theme.Text, null);
-
-        // Abhi — sabse bada card, neela kinara
-        var doing = Activity.Doing.Length > 0 ? Activity.Doing
-            : working ? "Command chal raha hai…" : "Kuch nahi — agent ke agle kadam ka intezaar";
-        y = Section(g, draw, y, inner, "ABHI KYA KAR RAHA HAI", doing, Theme.Text, Theme.Accent);
-
-        // Kahaan + kya istemal
-        var where = Activity.TargetApp.Length > 0 ? Activity.TargetApp : "—";
-        var kind = Activity.TargetKind switch
+        if (!multi)
         {
-            "browser" => "Browser",
-            "terminal" => "Terminal",
-            "files" => "Files",
-            "shell" => "PowerShell (chhupa)",
-            "app" => "App",
-            _ => "",
-        };
-        var whereLine = kind.Length > 0 ? $"{kind}: {where}" : where;
-        if (Activity.Using.Length > 0) whereLine += $"\nIstemal: {Activity.Using}";
-        y = Section(g, draw, y, inner, "KAHAAN · KYA ISTEMAL", whereLine, Theme.Text, null);
+            if (Activity.Goal.Length > 0)
+                y = Section(g, draw, y, inner, "LAKSHYA", Activity.Goal, Theme.Text, null);
 
-        if (Activity.NotDoing.Length > 0)
-            y = Section(g, draw, y, inner, "KYA NAHI KAR RAHA", Activity.NotDoing, Theme.Warning, null);
+            // Abhi — sabse bada card, neela kinara
+            var doing = Activity.Doing.Length > 0 ? Activity.Doing
+                : working ? "Command chal raha hai…" : "Kuch nahi — agent ke agle kadam ka intezaar";
+            y = Section(g, draw, y, inner, "ABHI KYA KAR RAHA HAI", doing, Theme.Text, Theme.Accent);
 
-        if (Activity.Next.Length > 0)
-            y = Section(g, draw, y, inner, "AAGE KI SOCH", Activity.Next, Theme.Muted, null);
+            // Kahaan + kya istemal
+            var where = Activity.TargetApp.Length > 0 ? Activity.TargetApp : "—";
+            var kind = Activity.TargetKind switch
+            {
+                "browser" => "Browser",
+                "terminal" => "Terminal",
+                "files" => "Files",
+                "shell" => "PowerShell (chhupa)",
+                "app" => "App",
+                _ => "",
+            };
+            var whereLine = kind.Length > 0 ? $"{kind}: {where}" : where;
+            if (Activity.Using.Length > 0) whereLine += $"\nIstemal: {Activity.Using}";
+            y = Section(g, draw, y, inner, "KAHAAN · KYA ISTEMAL", whereLine, Theme.Text, null);
+
+            if (Activity.NotDoing.Length > 0)
+                y = Section(g, draw, y, inner, "KYA NAHI KAR RAHA", Activity.NotDoing, Theme.Warning, null);
+
+            if (Activity.Next.Length > 0)
+                y = Section(g, draw, y, inner, "AAGE KI SOCH", Activity.Next, Theme.Muted, null);
+        }
 
         // Tools — chhoti suchi
         var all = Activity.RecentTools();
+        var multiTools = multi;
         // Naya aaya aur malik upar scroll kiya hai to jagah wahi rahe.
         if (_toolScroll > 0 && all.Count > _lastToolCount) _toolScroll += all.Count - _lastToolCount;
         _lastToolCount = all.Count;
@@ -585,7 +567,8 @@ public sealed class ActivityPanel : Form
                     var cw = TextRenderer.MeasureText(t.Cmd, mono).Width;
                     var ms = t.Ms >= 1000 ? $"{t.Ms / 1000.0:0.0}s" : $"{t.Ms}ms";
                     var msW = TextRenderer.MeasureText(ms, small).Width;
-                    TextRenderer.DrawText(g, t.Detail, small,
+                    var detail = multiTools && t.Agent.Length > 0 ? $"{t.Agent}: {t.Detail}" : t.Detail;
+                    TextRenderer.DrawText(g, detail, small,
                         new Rectangle(Pad + 12 + cw, y, inner - 16 - cw - msW, 16), Theme.Muted,
                         TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
                     TextRenderer.DrawText(g, ms, small, new Point(W - Pad - msW, y), Theme.Muted);
@@ -605,7 +588,7 @@ public sealed class ActivityPanel : Form
         if (draw)
         {
             using var tiny = new Font("Segoe UI", 7.5f);
-            TextRenderer.DrawText(g, $"v{Program.Version} · Ctrl+Alt+P = turant Pause",
+            TextRenderer.DrawText(g, $"v{Program.Version} · Ctrl+Alt+P = sab turant Pause (full screen me bhi)",
                 tiny, new Point(Pad, y + 5), Theme.Offline);
             DrawGrip(g, y);
         }
@@ -714,6 +697,8 @@ public sealed class ActivityPanel : Form
         base.OnMouseDown(e);
         if (e.Button != MouseButtons.Left) return;
         if (_pauseRect.Contains(e.Location)) { _togglePause(); _dirty = true; return; }
+        foreach (var (rect, agent) in _agentRects)
+            if (rect.Contains(e.Location)) { Agents.TogglePaused(agent); _dirty = true; Invalidate(); return; }
         if (_yesRect.Contains(e.Location)) { Permission.Answer(1); return; }
         if (_leaseRect.Contains(e.Location)) { Permission.Answer(2); return; }
         if (_noRect.Contains(e.Location)) { Permission.Answer(0); return; }
@@ -746,7 +731,7 @@ public sealed class ActivityPanel : Form
         var hot = new[] { _pauseRect, _closeRect, _sizeRect, _yesRect, _leaseRect, _noRect, _revokeRect, _readRect,
             _updateRect, _minRect, _gearRect, _jumpRect, _folderRect, _logRect, _unblockRect };
         Cursor = _gripRect.Contains(e.Location) || _resizing ? Cursors.SizeNWSE
-            : hot.Any(r => r.Contains(e.Location)) ? Cursors.Hand : Cursors.Default;
+            : hot.Any(r => r.Contains(e.Location)) || _agentRects.Any(a => a.Rect.Contains(e.Location)) ? Cursors.Hand : Cursors.Default;
         if (_resizing)
         {
             W = Math.Clamp(e.X + 4, 280, 620);

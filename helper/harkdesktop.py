@@ -20,11 +20,16 @@ Commands:
   tap <pc> @e12                    ref se click
   tap <pc> --text "Save"           label se click
   tap <pc> <x> <y>                 coordinate se click (aakhri raasta)
-  type <pc> [--ref @e3] [--append] <text...>
+  type <pc> [--ref @e3] [--append] [--keyboard] <text...>
+                                   value-set pehle (focus nahi, parallel me surakshit);
+                                   keyboard aakhri raasta: har akshar par window jaanch,
+                                   baad me padh kar "verified"
   key <pc> ctrl+s                  key combo (enter, esc, alt+tab, ctrl+shift+t...)
   scroll <pc> [up|down] [--ref @e3]
-  screenshot <pc> <outfile> [--window <title> | --process <naam>]
-                                   JPEG tasveer file me (800px, tukdon me + sha256 jaanch)
+  screenshot <pc> <outfile> [--window <title> | --process <naam> | --desktop] [--max-width N]
+                                   JPEG tasveer file me; --desktop = poora desktop (saare
+                                   monitor). Har aakar ki tasveer gine hue tukdon me aati
+                                   hai (har tukde ka sha256, gira tukda hi dobara)
   open <pc> [--background] <app-naam...>
                                    naam se app kholo (path do to path se);
                                    --background = focus chhine bina kholne ki koshish
@@ -41,6 +46,9 @@ Commands:
   board <pc> [--note "..."]        saare agent ki haalat (kaun, kis window, kya) +
                                    saajha note; takraav se pehle dekho
   windows <pc>                     khuli windowon ki suchi
+  tile <pc> <window...> [--keep <title>] [--mode grid|rows|cols]
+                                   khidkiyaan barabar sajao; malik ki khidki (keep ya
+                                   abhi saamne wali) apni jagah rehti hai
   focus <pc> <title...> | focus <pc> --process <naam>
   status <pc>                      PC ki haalat (window, shell toggle, aadi)
   plan <pc> [--goal ..] [--doing ..] [--not-doing ..] [--next ..] [--using ..] [--clear]
@@ -54,8 +62,16 @@ Commands:
   cmd <pc> <cmd> [json-args]       koi bhi desktop command seedha
 
 Outcome pakka: har likhne wale command (tap/type/key/shell/open/batch...)
-ke saath helper ek _rid bhejta hai. Judav toote to helper dobara NAHI
-bhejta — "outcome" se poochh kar batata hai: sent / not_sent / unknown.
+ke saath helper ek _rid bhejta hai. Judav toote to helper andha dobara NAHI
+bhejta — "outcome" se PC ki yaad poochhta hai: sent = nateeja wahi se,
+running = intezaar, not_sent = wahi rid se ek baar (PC ek rid kabhi do baar
+nahi chalata), unknown = exit 4, pehle screen dekho.
+Padhne wale command (screen/windows/map/status...) judav toote to khud
+thoda ruk kar dobara (4 baar tak).
+
+Kai agent: HARKDESKTOP_AGENT=<naam> har agent ka apna rakho — panel par
+apna hissa, apne ref, apni lease ("lease dusre ke paas hai" = ruko/board
+dekho), malik us ek agent ko rok sakta hai (AGENT_PAUSED).
 
 Screen jawab: {window, process, lines: ["@e12 [button] \\"Save\\" tap"],
 diff: {added, removed}, settled}. Har action ke jawab me settled flag +
@@ -78,15 +94,19 @@ Exit code: 0 theek, 1 galti, 2 istemal/config ki galti,
 """
 
 import base64
+import concurrent.futures
+import gzip
 import hashlib
-import uuid
 import http.client
 import json
 import os
+import random
+import socket
 import sys
 import time
 import urllib.error
 import urllib.request
+import uuid
 
 USAGE = __doc__.strip()
 
@@ -128,29 +148,50 @@ def config():
 
 
 class TransportError(Exception):
-    """Relay se judav beech me toota — jawab aaya hi nahi."""
+    """Relay se judav beech me toota — jawab aaya hi nahi (ya adhoora aaya)."""
+
+
+VERSION = "0.6.0"
+STATS = {"requests": 0, "transport_errors": 0, "pieces": 0, "piece_retries": 0,
+         "piece_splits": 0, "read_retries": 0, "outcome_checks": 0, "resent_same_rid": 0}
+
+# Relay ka bada jawab beech me girta hai (asli naap: 1,369 byte ke gunaank par).
+# Isliye har bada jawab gine hue tukdon me aata hai. Tukde ka aakar: pehle
+# 3 KB (~4 KB JSON); jo tukda gire sirf wahi dobara, aur do baar gire to
+# 768 B ke chhote hisson me (har hissa < 1,369 B JSON).
+PIECE_WORKERS = max(1, int(os.environ.get("HARKDESKTOP_PIECE_WORKERS", "4")))
+SUB_PIECE = max(256, int(os.environ.get("HARKDESKTOP_SUB_PIECE", "768")))
 
 
 def request(method, path, body=None, timeout_s=45, retries=0):
+    """Sirf padhne wale / relay ke surakshit raaste ke liye retry."""
     attempt = 0
     while True:
         try:
-            return _request_once(method, path, body, timeout_s)
+            status, data = _request_once(method, path, body, timeout_s)
+            # Relay/PC ka kuch pal ka galti-jawab (PC beech me juda/timeout):
+            # padhne wale command par thoda ruk kar phir.
+            if retries and status in (502, 503, 504) and data.get("code") in (
+                    "phone_disconnected", "command_timeout", "phone_offline", "bad_gateway"):
+                raise TransportError(f"relay ne {status} {data.get('code')} diya")
+            return status, data
         except TransportError as e:
             if attempt >= retries:
                 fail(str(e))
             attempt += 1
-            print(
-                f"judav toota, dobara koshish {attempt}/{retries}...",
-                file=sys.stderr,
-            )
-            time.sleep(0.6 * attempt)
+            STATS["read_retries"] += 1
+            delay = min(4.0, 0.4 * (2 ** (attempt - 1))) * (0.6 + random.random() * 0.8)
+            print(f"judav toota ({e}), {delay:.1f}s ruk kar dobara {attempt}/{retries} (sirf padhne wala)...",
+                  file=sys.stderr)
+            time.sleep(delay)
 
 
 def _request_once(method, path, body=None, timeout_s=45):
     relay, token = config()
+    STATS["requests"] += 1
     data = None
-    headers = {"Authorization": f"Bearer {token}", "User-Agent": "HarkDesktopHelper/0.5.0"}
+    headers = {"Authorization": f"Bearer {token}", "User-Agent": f"HarkDesktopHelper/{VERSION}",
+               "Connection": "close"}
     if body is not None:
         data = json.dumps(body).encode("utf-8")
         headers["Content-Type"] = "application/json"
@@ -159,40 +200,70 @@ def _request_once(method, path, body=None, timeout_s=45):
         # Relay command ka jawab timeout_ms tak rokta hai, isliye thoda zyada.
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             raw = resp.read().decode("utf-8", "replace")
-            return resp.status, _parse_json(raw, resp.status)
+            return resp.status, _parse_json(raw, resp.status, strict=True)
     except urllib.error.HTTPError as e:
         try:
             raw = e.read().decode("utf-8", "replace")
-        except (http.client.RemoteDisconnected, http.client.IncompleteRead,
-                ConnectionResetError, BrokenPipeError) as cut:
-            raise TransportError(f"relay ka jawab beech me toota: {cut}")
-        return e.code, _parse_json(raw, e.code, fallback_error=e.reason)
-    except (http.client.RemoteDisconnected, http.client.IncompleteRead,
-            ConnectionResetError, BrokenPipeError) as e:
-        raise TransportError(f"relay ka jawab beech me toota: {e}")
+        except (http.client.HTTPException, ConnectionError, OSError) as cut:
+            STATS["transport_errors"] += 1
+            raise TransportError(f"relay ka jawab beech me toota: {cut!r}")
+        return e.code, _parse_json(raw, e.code, fallback_error=e.reason, strict=True)
+    except (http.client.HTTPException, ConnectionError, BrokenPipeError) as e:
+        STATS["transport_errors"] += 1
+        raise TransportError(f"relay ka jawab beech me toota: {e!r}")
     except urllib.error.URLError as e:
+        STATS["transport_errors"] += 1
         raise TransportError(f"relay tak nahi pahunche ({relay}): {e.reason}")
-    except TimeoutError:
-        fail("relay ne samay par jawab nahi diya")
+    except (TimeoutError, socket.timeout):
+        STATS["transport_errors"] += 1
+        raise TransportError("relay ne samay par jawab nahi diya")
+    except OSError as e:  # ssl/socket ka beech me tootna
+        STATS["transport_errors"] += 1
+        raise TransportError(f"relay ka judav toota: {e!r}")
 
 
-def _parse_json(raw, status, fallback_error=None):
+def _parse_json(raw, status, fallback_error=None, strict=False):
     try:
         data = json.loads(raw) if raw.strip() else {}
     except json.JSONDecodeError:
+        # 200 par adhoora JSON = jawab beech me kata (Content-Length ke bina).
+        if strict and status == 200 and raw.lstrip().startswith("{"):
+            STATS["transport_errors"] += 1
+            raise TransportError(f"jawab adhoora aaya ({len(raw)} akshar)")
         data = {"ok": False, "error": raw.strip() or fallback_error or f"HTTP {status}"}
     return data if isinstance(data, dict) else {"ok": True, "result": data}
 
 
-def ensure_ok(status, data):
+_RELAY_FEATURES = None
+
+
+def relay_features():
+    """Naya relay khud bade jawab rakhta hai (/result/piece). Ek baar poochho."""
+    global _RELAY_FEATURES
+    if _RELAY_FEATURES is None:
+        _RELAY_FEATURES = set()
+        if os.environ.get("HARKDESKTOP_RELAY_PIECES", "auto") != "off":
+            try:
+                status, data = _request_once("GET", "/health", None, 10)
+                if status == 200 and isinstance(data.get("features"), list):
+                    _RELAY_FEATURES = set(data["features"])
+            except TransportError:
+                pass
+    return _RELAY_FEATURES
+
+
+def ensure_ok(status, data, device=None):
     if not data.get("ok"):
         message = data.get("error") or f"relay ne HTTP {status} diya"
-        # PC ke error ke saath taaza screen/candidates aaye hon to woh bhi dikhao.
-        if isinstance(data.get("result"), (dict, list)):
-            print(
-                json.dumps(data["result"], ensure_ascii=False, indent=2),
-                file=sys.stderr,
-            )
+        result = data.get("result")
+        if device and isinstance(result, dict) and (result.get("_big") or result.get("_rbig")):
+            try:
+                result = _unwrap(device, result)
+            except SystemExit:
+                result = None
+        # PC ke error ke saath taaza screen/naksha/candidates aaye hon to woh bhi dikhao.
+        if isinstance(result, (dict, list)):
+            print(json.dumps(result, ensure_ascii=False, indent=2), file=sys.stderr)
         hint = ""
         text = str(message).lower()
         if "shell" in text and ("band" in text or "disabled" in text or "off" in text):
@@ -209,47 +280,129 @@ def print_json(value):
 
 
 # Sirf padhne wale command dobara bhejne par nuksaan nahi hota.
-# type/shell/click/key dohra bhejne se dohra kaam ho sakta hai — kabhi nahi.
-READ_ONLY_CMDS = {"screen", "windows", "status", "screenshot", "list_files"}
-
-
-READ_ONLY_CMDS |= {"screenshot_chunk", "outcome", "wait_for", "plan", "file_info", "map", "piece", "board"}
+# type/shell/click/key dohra bhejne se dohra kaam ho sakta hai — kabhi nahi
+# (unke liye _rid + outcome).
+READ_ONLY_CMDS = {"screen", "windows", "status", "screenshot", "list_files",
+                  "screenshot_chunk", "outcome", "wait_for", "plan", "file_info",
+                  "map", "piece", "board", "agents"}
 AGENT = os.environ.get("HARKDESKTOP_AGENT", "Hark")
 
 
-def fetch_big(device, env):
-    """PC par rakha bada jawab chhote tukdon me kheencho. Har tukda alag
-    request (padhna, dobara surakshit). Toote to wahi tukda chhota karke
-    dobara; chale to agla thoda bada. Aakhir me sha256 + gunzip."""
+def _piece_call(device, big_id, relay_side, extra):
+    """Ek tukda (ya hissa) maango. Padhne wala, dobara maangna surakshit."""
+    if relay_side:
+        body = {"id": big_id, **extra}
+        status, data = _request_once("POST", "/result/piece", body, 30)
+    else:
+        body = {"device": device, "cmd": "piece", "args": {"id": big_id, **extra}}
+        status, data = _request_once("POST", "/command", body, 30)
+    if not data.get("ok"):
+        err = str(data.get("error") or "")
+        if "big_expired" in err or data.get("code") == "big_expired":
+            fail("bada jawab ab PC/relay par nahi raha (10 min) — padhne wala command dobara chalao")
+        if status in (502, 503, 504):
+            raise TransportError(f"tukda: relay {status} {data.get('code')}")
+        ensure_ok(status, data)
+    res = data["result"] if not relay_side else data
+    try:
+        part = base64.b64decode(res["b64"], validate=True)
+    except (KeyError, ValueError, base64.binascii.Error) as e:
+        raise TransportError(f"tukda bigda: {e}")
+    if len(part) != int(res.get("len", len(part))):
+        raise TransportError("tukde ki lambai mel nahi khayi")
+    if res.get("sha256") and hashlib.sha256(part).hexdigest() != res["sha256"]:
+        raise TransportError("tukde ka sha256 mel nahi khaya")
+    return int(res["offset"]), part
+
+
+def _fetch_seq(device, env, relay_side, seq):
+    """Gina hua tukda `seq`. Gire to wahi dobara; do baar gire to chhote hisson me."""
+    big_id = env.get("_big") or env.get("_rbig")
+    chunk = int(env["chunk"])
     total = int(env["bytes"])
-    buf = bytearray()
-    size, fails = 6144, 0
-    while len(buf) < total:
-        body = {"device": device, "cmd": "piece",
-                "args": {"id": env["_big"], "offset": len(buf), "len": size}}
+    want = min(chunk, total - seq * chunk)
+    for attempt in range(3):
         try:
-            status, data = _request_once("POST", "/command", body, 30)
+            offset, part = _piece_call(device, big_id, relay_side, {"seq": seq})
+            if offset != seq * chunk or len(part) != want:
+                raise TransportError("tukde ka offset/lambai galat")
+            STATS["pieces"] += 1
+            return part
+        except TransportError:
+            STATS["piece_retries"] += 1
+            time.sleep(0.15 * (attempt + 1) + random.random() * 0.2)
+    # Chhote hisse: har hissa ek JSON jawab < 1,369 B.
+    STATS["piece_splits"] += 1
+    buf = bytearray()
+    fails = 0
+    while len(buf) < want:
+        try:
+            offset, part = _piece_call(device, big_id, relay_side,
+                                       {"seq": seq, "sub": len(buf), "len": SUB_PIECE})
+            if offset != seq * chunk + len(buf) or not part:
+                raise TransportError("hisse ka offset galat")
+            buf += part
+            STATS["pieces"] += 1
         except TransportError:
             fails += 1
-            if fails > 12:
-                fail(f"bada jawab {len(buf)}/{total} byte par atka — 12 tukde-koshish fail")
+            STATS["piece_retries"] += 1
+            if fails > 24:
+                fail(f"tukda {seq} {len(buf)}/{want} byte par atka — 24 koshish fail (relay ka raasta bahut toot raha hai)")
+            time.sleep(0.2 + random.random() * 0.3)
+    return bytes(buf)
+
+
+def _fetch_legacy(device, env):
+    """v0.5 PC (lifafe me v nahi): offset/len tukde, ek ke baad ek."""
+    total = int(env["bytes"])
+    buf = bytearray()
+    size, fails = 3072, 0
+    while len(buf) < total:
+        try:
+            offset, part = _piece_call(device, env["_big"], False, {"offset": len(buf), "len": size})
+            if offset != len(buf) or not part:
+                raise TransportError("offset mel nahi khaya")
+            buf += part
+            STATS["pieces"] += 1
+        except TransportError:
+            fails += 1
+            STATS["piece_retries"] += 1
+            if fails > 30:
+                fail(f"bada jawab {len(buf)}/{total} byte par atka")
             size = max(512, size // 2)
-            time.sleep(0.3)
-            continue
-        ensure_ok(status, data)
-        part = base64.b64decode(data["result"]["b64"], validate=True)
-        if int(data["result"]["offset"]) != len(buf) or not part:
-            fail("tukde ka offset mel nahi khaya")
-        buf += part
-        size = min(16384, int(size * 1.5))
-    if hashlib.sha256(bytes(buf)).hexdigest() != env["sha256"]:
-        fail("bada jawab jodne par sha256 nahi mila — command dobara padho")
-    import gzip
-    return json.loads(gzip.decompress(bytes(buf)).decode("utf-8"))
+            time.sleep(0.2)
+    return bytes(buf)
+
+
+def fetch_big(device, env):
+    """PC (ya relay) par rakha bada jawab gine hue tukdon me kheencho —
+    saath-saath (4 tak), har tukde ka sha256, gira tukda hi dobara. Aakhir me
+    poore ka sha256 + gunzip. Kuch bhi mel na khaye to jhootha nateeja nahi."""
+    relay_side = bool(env.get("_rbig"))
+    total = int(env["bytes"])
+    if int(env.get("v", 1)) < 2 and not relay_side:
+        data = _fetch_legacy(device, env)
+    else:
+        chunks = int(env["chunks"])
+        parts = [None] * chunks
+        if chunks == 1 or PIECE_WORKERS == 1:
+            for i in range(chunks):
+                parts[i] = _fetch_seq(device, env, relay_side, i)
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(PIECE_WORKERS, chunks)) as ex:
+                futs = {ex.submit(_fetch_seq, device, env, relay_side, i): i for i in range(chunks)}
+                for f in concurrent.futures.as_completed(futs):
+                    parts[futs[f]] = f.result()
+        data = b"".join(parts)
+    if len(data) != total or hashlib.sha256(data).hexdigest() != env["sha256"]:
+        fail("bada jawab jodne par sha256 nahi mila — padhne wala command dobara chalao")
+    if env.get("enc", "gzip") == "gzip":
+        data = gzip.decompress(data)
+    return json.loads(data.decode("utf-8"))
 
 
 def _unwrap(device, res):
-    if isinstance(res, dict) and res.get("_big") and "sha256" in res:
+    if isinstance(res, dict) and (res.get("_big") or res.get("_rbig")) and "sha256" in res:
         return fetch_big(device, res)
     return res
 
@@ -258,23 +411,34 @@ def send_command(device, cmd, args, timeout_ms=None):
     return _unwrap(device, _send_command(device, cmd, args, timeout_ms))
 
 
-def _send_command(device, cmd, args, timeout_ms=None):
+def _body(device, cmd, args, timeout_ms=None):
     args = dict(args or {})
     args.setdefault("_agent", AGENT)
-    args.setdefault("_pieces", True)
+    body = {"device": device, "cmd": cmd, "args": args}
+    if "result-pieces" in relay_features():
+        args.setdefault("_pieces", "relay")  # relay khud rakhega; PC sirf bahut bada ho tab
+        body["pieces"] = True
+    else:
+        args.setdefault("_pieces", True)
+    if timeout_ms:
+        body["timeout_ms"] = int(timeout_ms)
+    return body
+
+
+def _send_command(device, cmd, args, timeout_ms=None):
+    args = dict(args or {})
     write = cmd not in READ_ONLY_CMDS and cmd not in ("status", "ask")
     rid = None
     if write:
         rid = args.setdefault("_rid", uuid.uuid4().hex[:20])
-    body = {"device": device, "cmd": cmd, "args": args}
+    body = _body(device, cmd, args, timeout_ms)
     timeout_s = 45
     if timeout_ms:
-        body["timeout_ms"] = int(timeout_ms)
         timeout_s = int(timeout_ms) / 1000 + 15
     if not write:
         status, data = request("POST", "/command", body, timeout_s=timeout_s,
-                               retries=2 if cmd in READ_ONLY_CMDS else 0)
-        ensure_ok(status, data)
+                               retries=4 if cmd in READ_ONLY_CMDS else 0)
+        ensure_ok(status, data, device)
         return data.get("result")
     # Likhne wala: kabhi andha dobara nahi. Judav toote to PC se poochho.
     try:
@@ -282,28 +446,61 @@ def _send_command(device, cmd, args, timeout_ms=None):
     except TransportError as e:
         print(f"judav toota ({e}) — PC se poochh raha hoon ki command chala ya nahi...",
               file=sys.stderr)
-        verdict = check_outcome(device, rid)
-        print_json(verdict)
-        raise SystemExit(4 if verdict.get("outcome") == "unknown" else 1)
-    ensure_ok(status, data)
+        return _recover_write(device, body, rid, timeout_s)
+    ensure_ok(status, data, device)
     return data.get("result")
 
 
-def check_outcome(device, rid):
-    for attempt in range(4):
+def _recover_write(device, body, rid, timeout_s):
+    """Likhne wale command ka judav toota. PC ki apni yaad (rid) se pakka karo:
+    sent = ho chuka (nateeja wahi se), running = intezaar, not_sent = PC tak
+    pahuncha hi nahi — tab WAHI rid se ek baar dobara (PC wahi rid dobara kabhi
+    nahi chalata, isliye dohra kaam asambhav)."""
+    resent = False
+    deadline = time.time() + max(20, timeout_s)
+    while True:
+        verdict = check_outcome(device, rid, deadline)
+        outcome = verdict.get("outcome")
+        if outcome == "sent":
+            print("PC par chal chuka tha — nateeja PC ki yaad se (dobara nahi chalaya)", file=sys.stderr)
+            return verdict.get("result")
+        if outcome == "failed":
+            print_json(verdict)
+            fail(f"PC par command fail hua: {verdict.get('error')}")
+        if outcome == "not_sent" and not resent:
+            resent = True
+            STATS["resent_same_rid"] += 1
+            print("PC tak pahuncha hi nahi tha — wahi rid se ek baar bhej raha hoon (dohra kaam asambhav)",
+                  file=sys.stderr)
+            try:
+                status, data = _request_once("POST", "/command", body, timeout_s)
+                ensure_ok(status, data, device)
+                return data.get("result")
+            except TransportError:
+                continue
+        print_json(verdict)
+        raise SystemExit(4)
+
+
+def check_outcome(device, rid, deadline=None):
+    deadline = deadline or time.time() + 20
+    attempt = 0
+    while True:
+        STATS["outcome_checks"] += 1
         try:
-            status, data = _request_once(
-                "POST", "/command",
-                {"device": device, "cmd": "outcome", "args": {"rid": rid}}, 30)
+            status, data = _request_once("POST", "/command",
+                                         _body(device, "outcome", {"rid": rid}), 30)
             if data.get("ok"):
-                res = data.get("result") or {}
+                res = _unwrap(device, data.get("result") or {})
                 if res.get("outcome") != "running":
                     return res
         except TransportError:
             pass
-        time.sleep(1.5 * (attempt + 1))
-    return {"rid": rid, "outcome": "unknown",
-            "note": "PC se pakka jawab nahi mila — dobara mat bhejo, pehle screen dekho"}
+        attempt += 1
+        if time.time() > deadline:
+            return {"rid": rid, "outcome": "unknown",
+                    "note": "PC se pakka jawab nahi mila — dobara mat bhejo, pehle screen dekho"}
+        time.sleep(min(3.0, 0.5 * attempt))
 
 
 def need(args, count, usage):
@@ -453,6 +650,9 @@ def cmd_type(args):
         elif rest[0] == "--append":
             type_args["append"] = True
             rest = rest[1:]
+        elif rest[0] == "--keyboard":
+            type_args["keyboard"] = True
+            rest = rest[1:]
         elif rest[0] == "--":
             rest = rest[1:]
             break
@@ -493,8 +693,19 @@ def cmd_scroll(args):
 
 
 def cmd_screenshot(args):
-    need(args, 2, "screenshot <pc> <outfile> [--window <title> | --process <naam>]")
-    target, rest = extract_target(args[1:])
+    need(args, 2, "screenshot <pc> <outfile> [--window <title> | --process <naam> | --desktop] [--max-width N]")
+    rest_in = list(args[1:])
+    extra = {}
+    if "--desktop" in rest_in:
+        rest_in.remove("--desktop")
+        extra["desktop"] = True
+    if "--max-width" in rest_in:
+        i = rest_in.index("--max-width")
+        need(rest_in, i + 2, "screenshot ... --max-width <px>")
+        extra["max_width"] = int(rest_in[i + 1])
+        del rest_in[i:i + 2]
+    target, rest = extract_target(rest_in)
+    target.update(extra)
     if not rest:
         fail("screenshot ke liye outfile chahiye", 2)
     result = send_command(args[0], "screenshot", target, timeout_ms=30000)
@@ -770,6 +981,28 @@ def cmd_board(args):
     print_json(send_command(args[0], "board", a))
 
 
+def cmd_tile(args):
+    need(args, 2, "tile <pc> <window...> [--keep <title>] [--mode grid|rows|cols]")
+    device, rest = args[0], list(args[1:])
+    tile_args = {}
+    wins = []
+    i = 0
+    while i < len(rest):
+        if rest[i] in ("--keep", "--mode") and i + 1 < len(rest):
+            tile_args[rest[i][2:]] = rest[i + 1]
+            i += 2
+        elif rest[i] == "--process" and i + 1 < len(rest):
+            wins.append({"process": rest[i + 1]})
+            i += 2
+        else:
+            wins.append(rest[i])
+            i += 1
+    if not wins:
+        fail("tile ke liye kam se kam ek window ka naam do", 2)
+    tile_args["windows"] = wins
+    print_json(send_command(device, "tile", tile_args))
+
+
 def cmd_ask(args):
     need(args, 2, 'ask <pc> "<sawaal>"')
     print_json(send_command(args[0], "ask", {"question": " ".join(args[1:])}, timeout_ms=60000))
@@ -950,6 +1183,7 @@ COMMANDS = {
     "ask": cmd_ask,
     "map": cmd_map,
     "board": cmd_board,
+    "tile": cmd_tile,
     "outcome": cmd_outcome,
     "put": cmd_put,
     "get": cmd_get,

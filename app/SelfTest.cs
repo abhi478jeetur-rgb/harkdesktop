@@ -344,7 +344,8 @@ public static class SelfTest
         {
             var before = Native.GetForegroundWindow();
             if (before == IntPtr.Zero) throw new SkipException("is mahaul me koi foreground window hi nahi");
-            var (stayed, restored, win) = QuietLaunch.Launch("notepad.exe");
+            var lr = QuietLaunch.Launch("notepad.exe");
+            var (stayed, restored, win) = (lr.StayedBack, lr.Restored, lr.NewWindow);
             try
             {
                 foreach (var p in Process.GetProcessesByName("notepad")) { try { p.Kill(); } catch { } }
