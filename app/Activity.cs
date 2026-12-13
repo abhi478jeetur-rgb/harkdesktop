@@ -177,7 +177,8 @@ public sealed class ActivityPanel : Form
         _togglePause = togglePause;
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
-        TopMost = true;
+        // TopMost property Show par window ko activate kar deta hai (WinForms ki
+        // purani aadat) — isliye topmost sirf CreateParams se, bina focus chhine.
         StartPosition = FormStartPosition.Manual;
         BackColor = Theme.Bg;
         DoubleBuffered = true;
@@ -219,7 +220,7 @@ public sealed class ActivityPanel : Form
         get
         {
             var cp = base.CreateParams;
-            cp.ExStyle |= 0x08000000 | 0x00000080; // NOACTIVATE | TOOLWINDOW
+            cp.ExStyle |= 0x08000000 | 0x00000080 | 0x00000008; // NOACTIVATE | TOOLWINDOW | TOPMOST
             cp.ClassStyle |= 0x00020000;           // CS_DROPSHADOW
             return cp;
         }

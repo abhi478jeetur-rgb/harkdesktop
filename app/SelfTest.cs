@@ -221,7 +221,7 @@ public static class SelfTest
             for (var x = 0; x < bmp.Width; x += 7) for (var y = 0; y < bmp.Height; y += 7) colors.Add(bmp.GetPixel(x, y).ToArgb());
             var fgSame = Native.GetForegroundWindow() == fgBefore;
             return (panel.Visible && panel.Height > 200 && colors.Count > 20 && fgSame,
-                $"h={panel.Height}, rang={colors.Count}, focus same={fgSame}");
+                $"h={panel.Height}, rang={colors.Count}, focus same={fgSame} (pehle \"{Native.WindowTitle(fgBefore)}\", ab \"{Native.WindowTitle(Native.GetForegroundWindow())}\")");
         });
 
         Check("floating Pause button dikhta hai", () =>

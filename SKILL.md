@@ -304,6 +304,34 @@ python3 helper/harkdesktop.py plan <pc> --goal "GitHub repo ka README sudhaarna"
 - Kaam khatm: `plan <pc> --clear`.
 - `plan` Pause me bhi chalta hai (sirf panel badalta hai, haath nahi).
 
+## 6c. v0.4 — naye haath (zaroor padho)
+
+**Screenshot tukdon me.** Jawab me sirf pehla tukda (24 KB) + `shot_id`, `chunks`, `sha256`. Helper baaki tukde `screenshot_chunk` se laata hai aur sha256 jaanchta hai. Default 800px, quality 60 (`max_width`, `quality` args se badlo).
+
+**Outcome pakka, duplicate-rok.** Helper har likhne wale command (tap/type/key/scroll/open/shell/batch/file) ke saath `_rid` bhejta hai. Judav toote to helper dobara NAHI bhejta; `outcome` se poochhta hai:
+- `sent` — ho gaya (nateeja saath), `failed` — PC par galti, `running` — chal raha, `not_sent` — PC tak pahuncha hi nahi (dobara bhejna surakshit), `unknown` — pakka pata nahi: **dobara mat bhejo, pehle screen dekho**. (exit code 4)
+- Padhne wale (screen, screenshot, windows, list_files, wait) khud 2 baar retry karte hain.
+
+**Ijazat panel par.** `allow_foreground=true` ab apne aap ijazat nahi. PC ke Live panel par sawaal aata hai: Haan / 10 min tak haan (lease) / Na. 45s me jawab na mile to `PERMISSION_TIMEOUT`, kuch nahi chhua. Malik kabhi bhi "Roko" (lease khatam) ya "Sirf-dekhna" (READ_ONLY) daba sakta hai. Khud poochhna ho: `ask <pc> "Mail bhej dun?"`.
+
+**Agent ka apna cursor.** Click par neela agent-cursor insaan jaisa chalta hai (Fitts samay, halka mod, kabhi zara aage nikal kar wapas). Pehle UIA pattern; na chale to window ko seedha posted click (malik ka cursor nahi hilta). Chrome/Edge/Electron posted click nahi maante — tab ijazat maangi jaati hai, asli click ke baad cursor wapas wahin.
+
+**Background kholna.** `open --background` app ko minimized-bina-focus kholta hai; app phir bhi saamne aaye to peeche bhej kar malik ki window wapas. Jawab me `background` aur `focus_restored` sach batate hain.
+
+**Khaali dhacha?** `empty_reason` padho (minimize / Chromium accessibility band / custom-drawn). Chromium pehli baar khaali ho to app khud 0.7s baad ek baar aur padhta hai.
+
+**Type surakshit.** Har 16 akshar se pehle jaanch ki wahi window saamne hai; badli to `WRONG_WINDOW` aur kitne akshar gaye wo likha.
+
+**File aana-jaana (resume).** `put <pc> <local> [pc-path]`, `get <pc> <pc-file> <local>`. 8 MB tukde, har tukde ka sha256; toote to dobara chalao, sirf bache tukde jayenge. PC par sirf `Downloads\HarkDesktop` ya tray me jode folder; `..`/junction band.
+
+**Raste ki yaad.** `route save <pc> <naam> @steps.json`, `route run <pc> <naam>`, `route list <pc>`. Send/Pay/Delete jaisa kadam ho to `--confirm` ke bina nahi chalta — malik se poochh kar.
+
+**Khabar.** `plan <pc> --done --doing "..."` = tray par "Kaam khatam"; `--stuck --not-doing "..."` = "Agent atka". Ijazat/atakne par tray khud batata hai.
+
+**Update.** PC wala Live panel me "Update dekho" dabaye: naya ho to "Naya vX — Update karo" → download, sha256 jaanch, khud badal kar restart. Zip dobara nahi.
+
+**Selftest.** Har build par GitHub Actions `HarkDesktop.exe --selftest` chalata hai (asli Windows); fail ho to release nahi banti. Report release me `selftest.json`.
+
 ## 7. Permission / toggle (user ke haath me)
 
 | Cheez | Kahan | Default |
