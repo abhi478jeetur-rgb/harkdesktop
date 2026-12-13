@@ -145,6 +145,22 @@ public class AgentTests
     }
 
     [Fact]
+    public void Task_list_per_agent_with_done_count()
+    {
+        Agents.Reset();
+        Agents.SetTasks("A", new[] { ("pehla", true), ("dusra", false), ("teesra", false) });
+        Agents.SetTasks("B", new[] { ("alag", false) });
+        var board = Agents.BoardJson("A");
+        var a = board["agents"]!.AsArray().Select(n => n!.AsObject())
+            .First(x => x["agent"]!.GetValue<string>() == "A");
+        Assert.Equal(3, a["tasks_total"]!.GetValue<int>());
+        Assert.Equal(1, a["tasks_done"]!.GetValue<int>());
+        Assert.Equal(1, Agents.Get("B")!.Tasks.Count);
+        Agents.ClearPlan("A");
+        Assert.Empty(Agents.Get("A")!.Tasks);
+    }
+
+    [Fact]
     public void Owner_can_pause_one_agent_others_continue()
     {
         Agents.Reset();
