@@ -1,0 +1,185 @@
+using System.Text.Json.Nodes;
+using FlaUI.Core;
+using FlaUI.Core.AutomationElements;
+using FlaUI.Core.Definitions;
+using FlaUI.UIA3;
+
+namespace HarkDesktop;
+
+// Screen ka dhacha: saamne wali window ka chhanta UIA tree,
+// ek-line ref roop me — @e12 [button] "Save" tap
+// Bounds PC par rehte hain; ref se tap/type hota hai.
+// Har action ke jawab me badla hissa (diff) jata hai.
+public sealed class ScreenReader : IDisposable
+{
+    private readonly UIA3Automation _automation = new();
+    private Dictionary<string, AutomationElement> _refs = new();
+    private List<string> _lastLines = new();
+    private string _lastWindowKey = "";
+
+    private static readonly HashSet<ControlType> Interactive = new()
+    {
+        ControlType.Button, ControlType.Edit, ControlType.ComboBox,
+        ControlType.CheckBox, ControlType.RadioButton, ControlType.Hyperlink,
+        ControlType.MenuItem, ControlType.TabItem, ControlType.ListItem,
+        ControlType.TreeItem, ControlType.DataItem, ControlType.Slider,
+        ControlType.Spinner, ControlType.SplitButton, ControlType.Document,
+    };
+
+    public sealed record Snapshot(
+        IntPtr Handle, string Title, string Process, uint Pid,
+        List<string> Lines, Dictionary<string, AutomationElement> Refs);
+
+    public Snapshot Capture()
+    {
+        var handle = Native.GetForegroundWindow();
+        if (handle == IntPtr.Zero)
+            throw new CommandError("no_window", "saamne koi window nahi hai");
+        var title = Native.WindowTitle(handle);
+        var (pid, process) = Native.WindowProcess(handle);
+        if (Guard.IsUac(process))
+            throw new CommandError("UAC_PENDING",
+                "UAC (admin ijazat) wali khidki khuli hai — ye main click nahi kar sakta, PC wale ko haan/na karna hoga");
+        if (Guard.IsBlocked(process, title))
+            throw new CommandError("GUARD_BLOCKED",
+                $"suraksha rok: \"{title}\" ({process}) par haath band hai — banking/password-manager/Windows Security par control nahi chalta");
+
+        AutomationElement root;
+        try { root = _automation.FromHandle(handle); }
+        catch (Exception e)
+        {
+            throw new CommandError("tree_failed", $"window ka dhacha nahi mila: {e.Message}");
+        }
+
+        var lines = new List<string>();
+        var refs = new Dictionary<string, AutomationElement>();
+        var visited = 0;
+        var queue = new Queue<(AutomationElement El, int Depth)>();
+        queue.Enqueue((root, 0));
+        while (queue.Count > 0 && lines.Count < 300 && visited < 4000)
+        {
+            var (el, depth) = queue.Dequeue();
+            visited++;
+            try
+            {
+                var line = Describe(el, refs.Count + 1);
+                if (line != null)
+                {
+                    var refName = "@e" + (refs.Count + 1);
+                    refs[refName] = el;
+                    lines.Add(refName + " " + line);
+                }
+                if (depth < 14)
+                    foreach (var child in el.FindAllChildren())
+                        queue.Enqueue((child, depth + 1));
+            }
+            catch { /* stale element: chhod do */ }
+        }
+        _refs = refs;
+        return new Snapshot(handle, title, process, pid, lines, refs);
+    }
+
+    private static string? Describe(AutomationElement el, int _)
+    {
+        if (el.IsOffscreen) return null;
+        var rect = el.BoundingRectangle;
+        if (rect.Width <= 0 || rect.Height <= 0) return null;
+        var type = el.ControlType;
+        var name = (el.Name ?? "").Trim();
+        var isInteractive = Interactive.Contains(type);
+        if (!isInteractive && name.Length == 0) return null;
+        if (!isInteractive && type != ControlType.Text && type != ControlType.HeaderItem
+            && type != ControlType.StatusBar)
+            return null;
+
+        var role = type.ToString().ToLowerInvariant();
+        var label = name.Length > 80 ? name[..80] + "…" : name;
+        var suffix = "";
+        if (type == ControlType.Edit || type == ControlType.Document)
+        {
+            var isPassword = false;
+            try { isPassword = el.Properties.IsPassword.ValueOrDefault; } catch { }
+            suffix = isPassword ? " type [password — text kabhi bahar nahi]" : " type";
+            // Value sirf tab, jab password na ho aur chhota ho.
+            if (!isPassword)
+            {
+                try
+                {
+                    var value = el.Patterns.Value.PatternOrDefault?.Value.ValueOrDefault?.Trim();
+                    if (!string.IsNullOrEmpty(value) && value.Length <= 60 && value != name)
+                        suffix += $" value=\"{value}\"";
+                }
+                catch { }
+            }
+        }
+        else if (isInteractive) suffix = " tap";
+        if (!el.IsEnabled) suffix += " [band]";
+        try
+        {
+            var toggle = el.Patterns.Toggle.PatternOrDefault;
+            if (toggle != null) suffix += $" [{toggle.ToggleState.Value.ToString().ToLowerInvariant()}]";
+        }
+        catch { }
+        return $"[{role}] \"{label}\"{suffix}";
+    }
+
+    // Screen jawab + pichli screen se diff (wahi window ho tab).
+    public JsonObject ScreenJson(Snapshot snap)
+    {
+        var key = snap.Process + "|" + snap.Title;
+        var added = new List<string>();
+        var removed = new List<string>();
+        if (_lastWindowKey == key)
+        {
+            var before = _lastLines.Select(StripRef).ToHashSet();
+            var after = snap.Lines.Select(StripRef).ToHashSet();
+            added = snap.Lines.Where(l => !before.Contains(StripRef(l))).Take(60).ToList();
+            removed = _lastLines.Where(l => !after.Contains(StripRef(l)))
+                .Select(StripRef).Take(60).ToList();
+        }
+        _lastLines = snap.Lines;
+        _lastWindowKey = key;
+        return new JsonObject
+        {
+            ["window"] = snap.Title,
+            ["process"] = snap.Process,
+            ["lines"] = new JsonArray(snap.Lines.Select(l => (JsonNode)l).ToArray()),
+            ["diff"] = new JsonObject
+            {
+                ["added"] = new JsonArray(added.Select(l => (JsonNode)l).ToArray()),
+                ["removed"] = new JsonArray(removed.Select(l => (JsonNode)l).ToArray()),
+            },
+            ["settled"] = true,
+        };
+    }
+
+    private static string StripRef(string line)
+    {
+        var i = line.IndexOf(' ');
+        return i > 0 ? line[(i + 1)..] : line;
+    }
+
+    public AutomationElement ResolveRef(string refName)
+    {
+        var key = refName.StartsWith("@") ? refName : "@" + refName;
+        if (_refs.TryGetValue(key, out var el)) return el;
+        throw new CommandError("ref_not_found",
+            $"{key} is screen par nahi hai — pehle screen padho, phir taaza ref se tap karo");
+    }
+
+    public AutomationElement? FindByText(Snapshot snap, string text)
+    {
+        AutomationElement? contains = null;
+        foreach (var (refName, el) in snap.Refs)
+        {
+            string name;
+            try { name = (el.Name ?? "").Trim(); } catch { continue; }
+            if (name.Equals(text, StringComparison.OrdinalIgnoreCase)) return el;
+            if (contains == null && name.Contains(text, StringComparison.OrdinalIgnoreCase))
+                contains = el;
+        }
+        return contains;
+    }
+
+    public void Dispose() => _automation.Dispose();
+}
