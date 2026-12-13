@@ -220,3 +220,19 @@ public static class Takeover
         return leaseHolder(windowUnderCursor);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Foreground guard: malik khud haal me (asli mouse/keyboard, inject nahi)
+// kaam kar raha ho to agent saamne wala kaam (focus lena, asli mouse/
+// keyboard) na kare — focus ki daud aur akshar bigadne ki jad yahi hai.
+// Background kaam (pattern/PostMessage) isse nahi rukta. idleMs < 0 matlab
+// malik ka input kabhi dikha hi nahi — tab rok nahi (hook na chale to bhi
+// agent atke nahi; Pause/takeover tab bhi malik ke haath me hain).
+// ---------------------------------------------------------------------------
+public static class ForegroundGuard
+{
+    public const int DefaultQuietMs = 3000;
+
+    public static bool OwnerBusy(long idleMs, int quietMs = DefaultQuietMs) =>
+        idleMs >= 0 && idleMs < Math.Clamp(quietMs, 0, 60000);
+}
