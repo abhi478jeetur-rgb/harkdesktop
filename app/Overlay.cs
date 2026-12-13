@@ -443,13 +443,14 @@ public sealed class FloatingButton : LayeredForm
     }
 }
 
-// Jis window par agent kaam kar raha hai, uske chaaron taraf chalti neeli
-// roshni (Muse ke tab-kinare jaisa) + upar chhoti goli "Hark kaam kar raha hai".
-// Click-through. Halkaapan: bitmap ek baar (PArgb, premultiply ki zaroorat
-// nahi), sirf kaam ke samay ~16fps, window hilne par jagah badalti hai.
+// Jis window par agent kaam kar raha hai, sirf usi ke kinare par us agent
+// ke rang ki sthir line; chamak kinare par thoda-thoda ghoomti hai, rang
+// ANDAR ki taraf failta hai — bahar roshni gol-gol nahi failti (malik ka
+// faisla). Fluctuate nahi: kaam shuru se khatm tak bani rehti hai.
+// Click-through; malik click kare/tab hilaaye to kinara nahi hatta.
 public sealed class WindowGlow : LayeredForm
 {
-    private const int GlowMargin = 14;      // window ke bahar roshni ki chaudai
+    private const int GlowMargin = 3;       // bahar sirf kinare ki line jitna; rang andar
     private const int PillH = 24;
     private readonly System.Windows.Forms.Timer _timer = new() { Interval = 62 };
     private IntPtr _target;
@@ -457,6 +458,7 @@ public sealed class WindowGlow : LayeredForm
     private Bitmap? _bmp;
     private float _phase;
     private string _label = "Hark kaam kar raha hai";
+    private Color _tint = Theme.Accent;     // is agent ka apna rang
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Rect { public int Left, Top, Right, Bottom; }
@@ -472,12 +474,13 @@ public sealed class WindowGlow : LayeredForm
 
     public bool Active => _timer.Enabled;
 
-    public bool Track(IntPtr hwnd, string label)
+    public bool Track(IntPtr hwnd, string label, Color tint)
     {
         if (hwnd == IntPtr.Zero || !IsWindow(hwnd) || Native.IsIconic(hwnd)) return false;
+        if (_target != hwnd) _lastRect = Rectangle.Empty;
         _target = hwnd;
         _label = label;
-        _lastRect = Rectangle.Empty;
+        _tint = tint;
         if (!_timer.Enabled) _timer.Start();
         Frame();
         return true;
@@ -531,22 +534,15 @@ public sealed class WindowGlow : LayeredForm
         var top = GlowMargin + PillH / 2;
         var frame = new Rectangle(GlowMargin, top, ww, wh);
 
-        var tint = Theme.GlowColor;
-        // Narm bahari roshni (blur jaisa): bahar dheere-dheere ghulti.
-        for (var i = GlowMargin; i >= 1; i -= 1)
+        var tint = _tint;
+        // Bahar koi roshni nahi — sirf kinare ki line (neeche). Rang andar
+        // ki taraf failta hai: kinare se 30px andar tak, dheere ghulta hua,
+        // dohari parat jaisa (kinare ke paas tez, andar halka).
+        for (var i = 1; i <= 30; i++)
         {
-            var t = 1f - (float)i / GlowMargin;
-            var a = (int)(Math.Pow(t, 2.6) * 120);
-            using var pen = new Pen(Color.FromArgb(a, tint), 2);
-            using var p = Theme.Rounded(Rectangle.Inflate(frame, i, i), 10 + i);
-            g.DrawPath(pen, p);
-        }
-        // Andar ki halki dhundh: kinare se 14px andar tak, kaam dhakta nahi.
-        for (var i = 1; i <= 14; i++)
-        {
-            var a = (int)(Math.Pow(1f - i / 14f, 2.2) * 46);
+            var a = (int)(Math.Pow(1f - i / 30f, 2.0) * 64);
             using var pen = new Pen(Color.FromArgb(a, tint), 1);
-            using var p = Theme.Rounded(Rectangle.Inflate(frame, -i, -i), Math.Max(2, 9 - i / 2));
+            using var p = Theme.Rounded(Rectangle.Inflate(frame, -i, -i), Math.Max(2, 9 - i / 3));
             g.DrawPath(pen, p);
         }
 
@@ -591,8 +587,7 @@ public sealed class WindowGlow : LayeredForm
             using var pen = new Pen(Color.FromArgb(200, tint), 1.2f);
             g.DrawPath(pen, pp);
         }
-        var pulse = (float)(0.5 + 0.5 * Math.Sin(_phase * Math.PI * 8));
-        using (var dot = new SolidBrush(Color.FromArgb((int)(140 + 115 * pulse), tint)))
+        using (var dot = new SolidBrush(Color.FromArgb(255, tint))) // sthir, fluctuate nahi
             g.FillEllipse(dot, pill.Left + 12, pill.Top + PillH / 2 - 4, 8, 8);
         // PArgb bitmap par TextRenderer (GDI) alpha bigaadta hai — GDI+ se likho.
         g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
