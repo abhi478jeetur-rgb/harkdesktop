@@ -186,6 +186,47 @@ public class AgentTests
         Assert.Null(Takeover.AgentToPause(true, 7, holder));  // agent ka apna (injected) click
         Assert.Null(Takeover.AgentToPause(false, 8, holder)); // bina lease wali window
     }
+
+    [Fact]
+    public void Lock_blocks_other_writer_until_unlock_or_expiry()
+    {
+        WindowLocks.Reset();
+        var now = DateTime.UtcNow;
+        WindowLocks.Now = () => now;
+        try
+        {
+            var r = WindowLocks.Acquire(42, "A", "Notepad", 30);
+            Assert.False(r.Renewed);
+            Assert.Equal(1800, r.SecondsLeft);
+            WindowLocks.Check(42, "A", "Notepad"); // malik likh sakta hai
+            var e = Assert.Throws<CommandError>(() => WindowLocks.Check(42, "B", "Notepad"));
+            Assert.Equal("LOCKED_BY_OTHER", e.Code);
+            Assert.Equal("A", e.Data2!["holder"]!.GetValue<string>());
+            Assert.Throws<CommandError>(() => WindowLocks.Acquire(42, "B", "Notepad"));
+            Assert.Throws<CommandError>(() => WindowLocks.Release(42, "B", "Notepad")); // dusra na khole
+            WindowLocks.Acquire(43, "B", "Chrome"); // dusri window chalegi
+            Assert.True(WindowLocks.Acquire(42, "A", "Notepad").Renewed); // apna renew
+            Assert.True(WindowLocks.Release(42, "A", "Notepad"));
+            Assert.False(WindowLocks.Release(42, "A", "Notepad")); // lock tha hi nahi
+            WindowLocks.Acquire(42, "A", "Notepad", 1);
+            now = now.AddMinutes(2);
+            WindowLocks.Check(42, "B", "Notepad"); // khatam lock: raasta khula
+            Assert.Null(WindowLocks.Holder(42));
+            Assert.Single(WindowLocks.Snapshot()); // sirf Chrome wala bacha
+        }
+        finally { WindowLocks.Now = () => DateTime.UtcNow; WindowLocks.Reset(); }
+    }
+
+    [Fact]
+    public void Foreground_guard_blocks_only_while_owner_recently_active()
+    {
+        Assert.True(ForegroundGuard.OwnerBusy(0));
+        Assert.True(ForegroundGuard.OwnerBusy(2999));
+        Assert.False(ForegroundGuard.OwnerBusy(3000));
+        Assert.False(ForegroundGuard.OwnerBusy(-1)); // kabhi dikha nahi: rok nahi
+        Assert.True(ForegroundGuard.OwnerBusy(5000, 10000));
+        Assert.False(ForegroundGuard.OwnerBusy(100, 0));
+    }
 }
 
 public class OcrAndLayoutTests
