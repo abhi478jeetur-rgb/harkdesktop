@@ -113,6 +113,7 @@ public sealed class TrayApp : ApplicationContext
         _agentTimer.Start();
         _relay = new RelayClient(cfg, handler, OnState);
         _relay.Start();
+        DirectServer.Start(cfg, handler); // band ho to kuch nahi karta
         ApplyAutoStart();
         RefreshVisuals();
         if (_cfg.FloatVisible) _floating.ShowAt(FloatHome());
