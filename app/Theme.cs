@@ -45,6 +45,16 @@ public static class Theme
     public static Color OnFill(Color fill) =>
         (0.299 * fill.R + 0.587 * fill.G + 0.114 * fill.B) / 255 > 0.6 ? Ink : Text;
 
+    // Live panel: gehra sheesha (dark glass) — malik ka chuna roop.
+    // Sirf panel ke rang; H button aur baaki theme waisa hi.
+    public static readonly Color PanelBg = Color.FromArgb(0x14, 0x14, 0x19);
+    public static readonly Color PanelCard = Color.FromArgb(0x2C, 0x2C, 0x2E);
+    public static readonly Color PanelCard2 = Color.FromArgb(0x3A, 0x3A, 0x3C);
+    public static readonly Color PanelBorder = Color.FromArgb(0x48, 0x48, 0x4A);
+    public static readonly Color PanelText = Color.FromArgb(0xF5, 0xF5, 0xF7);
+    public static readonly Color PanelMuted = Color.FromArgb(0x98, 0x98, 0x9F);
+    public static readonly Color PanelAccent = Color.FromArgb(0x0A, 0x84, 0xFF);
+
     public const int RadiusCard = 12;
     public const int RadiusControl = 8;
 
