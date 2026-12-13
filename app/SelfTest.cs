@@ -133,14 +133,20 @@ public static class SelfTest
             return (text == "namaste", $"box=\"{text}\"");
         });
 
-        Check("type bina ref background me: ijazat ke bina mana", () =>
+        Check("v0.6 type bina ref: akela editor value-set se (focus nahi chhina); keyboard bina ijazat mana", () =>
         {
-            try
-            {
-                Cmd("type", W(new JsonObject { ["text"] = "galat" }));
-                return (false, "type ho gaya — galat!");
-            }
-            catch (CommandError e) { return (e.Code == "BACKGROUND_NEEDS_FOREGROUND", e.Code); }
+            var fgBefore = Native.GetForegroundWindow();
+            var r = Cmd("type", W(new JsonObject { ["text"] = "bina ref" }));
+            var text = ""; form.Invoke(() => text = form.Box.Text);
+            var fgSame = Native.GetForegroundWindow() == fgBefore;
+            string code = "";
+            try { Cmd("type", W(new JsonObject { ["text"] = "galat", ["keyboard"] = true })); }
+            catch (CommandError e) { code = e.Code; }
+            var text2 = ""; form.Invoke(() => text2 = form.Box.Text);
+            WindowLeases.Reset();
+            return (text == "bina ref" && r["verified"]?.GetValue<bool>() == true && fgSame
+                    && code == "BACKGROUND_NEEDS_FOREGROUND" && text2 == "bina ref",
+                $"box=\"{text}\", verified={r["verified"]}, method={r["method"]}, focus same={fgSame}, keyboard={code}");
         });
 
         Check("ijazat: malik ne Na kaha to kuch nahi", () =>
