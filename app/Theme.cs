@@ -47,10 +47,20 @@ public static class Theme
 
     // Live panel: gehra sheesha (dark glass) — malik ka chuna roop.
     // Sirf panel ke rang; H button aur baaki theme waisa hi.
-    public static readonly Color PanelBg = Color.FromArgb(0x14, 0x14, 0x19);
-    public static readonly Color PanelCard = Color.FromArgb(0x2C, 0x2C, 0x2E);
-    public static readonly Color PanelCard2 = Color.FromArgb(0x3A, 0x3A, 0x3C);
-    public static readonly Color PanelBorder = Color.FromArgb(0x48, 0x48, 0x4A);
+    // v0.6.5: sach me gehra sheesha — upar halki roshni, neeche gehra,
+    // card par agent ke rang ki jhalak. Purana flat kaala gaya.
+    public static readonly Color PanelBg = Color.FromArgb(0x16, 0x16, 0x1E);
+    public static readonly Color PanelBgTop = Color.FromArgb(0x34, 0x34, 0x42);
+    public static readonly Color PanelBgBottom = Color.FromArgb(0x10, 0x10, 0x16);
+    public static readonly Color PanelCard = Color.FromArgb(0x2E, 0x2E, 0x38);
+    public static readonly Color PanelCard2 = Color.FromArgb(0x44, 0x44, 0x52);
+    public static readonly Color PanelBorder = Color.FromArgb(0x5A, 0x5A, 0x6A);
+    public static readonly Color PanelHi = Color.FromArgb(0x8E, 0x8E, 0xA8);
+
+    // Do rang milaao: t=0 par a, t=1 par b.
+    public static Color Blend(Color a, Color b, float t) => Color.FromArgb(
+        (int)(a.R + (b.R - a.R) * t), (int)(a.G + (b.G - a.G) * t),
+        (int)(a.B + (b.B - a.B) * t));
     public static readonly Color PanelText = Color.FromArgb(0xF5, 0xF5, 0xF7);
     public static readonly Color PanelMuted = Color.FromArgb(0x98, 0x98, 0x9F);
     public static readonly Color PanelAccent = Color.FromArgb(0x0A, 0x84, 0xFF);
