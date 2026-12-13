@@ -301,6 +301,11 @@ python3 helper/harkdesktop.py plan <pc> --goal "GitHub repo ka README sudhaarna"
 ```
 
 - Har bade kadam se pehle `plan` bhejo; chhote kadam par kisi bhi command ke args me `"doing": "..."` daal do.
+- **Task list (v0.6.4):** plan ke saath poori list bhejo — `--task "bacha kaam"` aur
+  `--task-done "ho gaya kaam"` jitni baar chahiye. Panel me har agent ke neeche
+  tick/cross ke saath dikhta hai, kitne bache saaf; malik header dabakar
+  chhota-bada kar sakta hai. Jaise-jaise task ho, use `--task-done` karke
+  poori list dobara bhejo — panel live update hota hai.
 - Kaam khatm: `plan <pc> --clear`.
 - `plan` Pause me bhi chalta hai (sirf panel badalta hai, haath nahi).
 
@@ -499,7 +504,7 @@ alert dikhe to aage badhne se pehle screen dekho. Seedha raasta
 (Tailscale IP)+`DirectToken` rakho, helper me
 `HARKDESKTOP_DIRECT=http://<tailscale-ip>:<port>` aur
 `HARKDESKTOP_DIRECT_TOKEN=...` — command relay ki jagah seedha PC jayega
-(badi file/screenshot tez). **Hybrid (v0.6.3):** direct rakha ho to helper
+(badi file/screenshot tez). **Hybrid (v0.6.3, TcpListener v0.6.4):** direct rakha ho to helper
 pehle seedha raasta parakhta hai, fail/timeout par khud relay par gir
 jaata hai (wahi `_rid`, dohra kaam nahi); `board` me har agent ka
 `route` (direct/relay) dikhta hai. Na rakho to relay hi default hai.
