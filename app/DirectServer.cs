@@ -67,6 +67,7 @@ public static class DirectServer
             var cmd = body["cmd"]?.GetValue<string>()
                 ?? throw new CommandError("bad_args", "cmd chahiye");
             var args = body["args"] as JsonObject ?? new JsonObject();
+            args["_route"] = "direct"; // raasta PC khud pakka likhta hai (hybrid)
             var result = handler.Execute(cmd, args);
             Reply(ctx, 200, new JsonObject { ["ok"] = true, ["result"] = result });
         }
