@@ -208,8 +208,8 @@ public sealed class TrayApp : ApplicationContext
 
             var cur = Cursor.Position;
             var top = GetAncestor(WindowFromPoint(cur), 2);
-            var holder = top == IntPtr.Zero || CommandHandler.IsOwnWindow(top) ? null : WindowLeases.Holder((long)top);
-            if (holder != null && !Agents.IsPaused(holder)) _hint.ShowFor(holder, cur);
+            var holder = top == IntPtr.Zero || CommandHandler.IsOwnWindow(top) ? null : AgentGuard.BlockedAgent(top);
+            if (holder != null) _hint.ShowFor(holder, cur);
             else _hint.HideHint();
 
             var fg = Native.GetForegroundWindow();
