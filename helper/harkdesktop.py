@@ -69,6 +69,9 @@ Commands:
   status <pc>                      PC ki haalat (window, shell toggle, aadi)
   plan <pc> [--goal ..] [--doing ..] [--not-doing ..] [--next ..] [--using ..] [--clear]
                                    Live panel par agent ki soch dikhao
+  notify <pc> [--title ..] [--url https://..] <text...>
+                                   PC par Windows notification; click par url khule.
+                                   Malik chat me na ho tab jawab ki khabar ke liye
   ask <pc> "<sawaal>"              malik se panel par Haan/Na poochho
   outcome <pc> <rid>               likhne wale command ka nateeja: sent/running/failed/not_sent
   put <pc> <local-file> [pc-path]  file PC par bhejo (resume, Downloads/HarkDesktop default)
@@ -84,6 +87,12 @@ running = intezaar, not_sent = wahi rid se ek baar (PC ek rid kabhi do baar
 nahi chalata), unknown = exit 4, pehle screen dekho.
 Padhne wale command (screen/windows/map/status...) judav toote to khud
 thoda ruk kar dobara (4 baar tak).
+
+Hybrid raasta: HARKDESKTOP_DIRECT=http://<tailscale-ip>:<port> +
+HARKDESKTOP_DIRECT_TOKEN rakho to helper pehle seedha raasta (Tailscale)
+parakhta hai; fail/timeout par khud relay par gir jaata hai (stderr me
+dikhata hai, board/panel par raasta likha aata hai). Na rakho to sirf
+relay — doston ke liye default wahi hai.
 
 Kai agent: HARKDESKTOP_AGENT=<naam> har agent ka apna rakho — panel par
 apna hissa, apne ref, apni lease ("lease dusre ke paas hai" = ruko/board
@@ -132,17 +141,18 @@ def fail(message, code=1):
     raise SystemExit(code)
 
 
-def config():
-    # Seedha raasta (Tailscale/LAN): HARKDESKTOP_DIRECT=http://100.x.x.x:8791
-    # rakho to command relay ki jagah seedha PC jayega (badi file/screenshot
-    # tez). Token tab HARKDESKTOP_DIRECT_TOKEN (PC config wala) chahiye.
-    # Na rakho to purana relay raasta hi default hai — kuch nahi badalta.
+def _direct():
+    """Seedha raasta (Tailscale/LAN) config ho to (url, token), warna None."""
     direct = os.environ.get("HARKDESKTOP_DIRECT", "").strip().rstrip("/")
-    if direct:
-        token = os.environ.get("HARKDESKTOP_DIRECT_TOKEN", "").strip()
-        if not token:
-            fail("HARKDESKTOP_DIRECT ke saath HARKDESKTOP_DIRECT_TOKEN bhi rakho", 2)
-        return direct, token
+    if not direct:
+        return None
+    token = os.environ.get("HARKDESKTOP_DIRECT_TOKEN", "").strip()
+    if not token:
+        fail("HARKDESKTOP_DIRECT ke saath HARKDESKTOP_DIRECT_TOKEN bhi rakho", 2)
+    return direct, token
+
+
+def _relay(required=True):
     relay = (
         os.environ.get("HARKDESKTOP_RELAY", "").strip()
         or os.environ.get("HARKPHONE_RELAY", "").strip()
@@ -151,18 +161,14 @@ def config():
         os.environ.get("HARKDESKTOP_TOKEN", "").strip()
         or os.environ.get("HARKPHONE_TOKEN", "").strip()
     )
-    if not relay:
-        fail(
-            "HARKDESKTOP_RELAY env set karo (relay ka https URL); "
-            "HARKPHONE_RELAY bhi chalega",
-            2,
-        )
-    if not token:
-        fail(
-            "HARKDESKTOP_TOKEN env set karo (relay ka ADMIN_TOKEN); "
-            "HARKPHONE_TOKEN bhi chalega",
-            2,
-        )
+    if not relay or not token:
+        if required:
+            fail(
+                "HARKDESKTOP_RELAY + HARKDESKTOP_TOKEN env set karo "
+                "(HARKPHONE_RELAY/HARKPHONE_TOKEN bhi chalega)",
+                2,
+            )
+        return None
     if relay.startswith("http://") and not (
         relay.startswith("http://localhost") or relay.startswith("http://127.0.0.1")
     ):
@@ -173,13 +179,49 @@ def config():
     return relay, token
 
 
+def config():
+    # Purane raaston ke liye: relay ho to relay, warna seedha.
+    return _relay(required=False) or _direct() or _relay()
+
+
+_ROUTE = None  # "direct" | "relay" — ek baar parakh kar tay, fail par badalta hai
+
+
+def route_choice():
+    """Hybrid: seedha raasta rakha ho to pehle use parakho (3s health);
+    chale to wahi, na chale to relay. Default (direct nahi) = relay."""
+    global _ROUTE
+    if _ROUTE is not None:
+        return _ROUTE
+    direct = _direct()
+    if direct is None:
+        _ROUTE = "relay"
+        return _ROUTE
+    try:
+        status, _ = _raw_request(direct, "GET", "/health", None, 3)
+        if status == 200:
+            _ROUTE = "direct"
+            print("raasta: seedha (Tailscale) — tez wala chala", file=sys.stderr)
+            return _ROUTE
+        raise TransportError(f"direct health HTTP {status}")
+    except TransportError as e:
+        if _relay(required=False) is None:
+            _ROUTE = "direct"  # relay hai hi nahi, seedha hi ek raasta
+            return _ROUTE
+        _ROUTE = "relay"
+        STATS["route_switches"] += 1
+        print(f"seedha raasta nahi chala ({e}) — relay par gir gaya", file=sys.stderr)
+        return _ROUTE
+
+
 class TransportError(Exception):
     """Relay se judav beech me toota — jawab aaya hi nahi (ya adhoora aaya)."""
 
 
-VERSION = "0.6.0"
+VERSION = "0.6.3"
 STATS = {"requests": 0, "transport_errors": 0, "pieces": 0, "piece_retries": 0,
-         "piece_splits": 0, "read_retries": 0, "outcome_checks": 0, "resent_same_rid": 0}
+         "piece_splits": 0, "read_retries": 0, "outcome_checks": 0, "resent_same_rid": 0,
+         "route_direct": 0, "route_relay": 0, "route_switches": 0}
 
 # Relay ka bada jawab beech me girta hai (asli naap: 1,369 byte ke gunaank par).
 # Isliye har bada jawab gine hue tukdon me aata hai. Tukde ka aakar: pehle
@@ -212,8 +254,8 @@ def request(method, path, body=None, timeout_s=45, retries=0):
             time.sleep(delay)
 
 
-def _request_once(method, path, body=None, timeout_s=45):
-    relay, token = config()
+def _raw_request(base_token, method, path, body=None, timeout_s=45):
+    base, token = base_token
     STATS["requests"] += 1
     data = None
     headers = {"Authorization": f"Bearer {token}", "User-Agent": f"HarkDesktopHelper/{VERSION}",
@@ -221,9 +263,8 @@ def _request_once(method, path, body=None, timeout_s=45):
     if body is not None:
         data = json.dumps(body).encode("utf-8")
         headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(relay + path, data=data, headers=headers, method=method)
+    req = urllib.request.Request(base + path, data=data, headers=headers, method=method)
     try:
-        # Relay command ka jawab timeout_ms tak rokta hai, isliye thoda zyada.
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             raw = resp.read().decode("utf-8", "replace")
             return resp.status, _parse_json(raw, resp.status, strict=True)
@@ -232,21 +273,56 @@ def _request_once(method, path, body=None, timeout_s=45):
             raw = e.read().decode("utf-8", "replace")
         except (http.client.HTTPException, ConnectionError, OSError) as cut:
             STATS["transport_errors"] += 1
-            raise TransportError(f"relay ka jawab beech me toota: {cut!r}")
+            raise TransportError(f"jawab beech me toota: {cut!r}")
         return e.code, _parse_json(raw, e.code, fallback_error=e.reason, strict=True)
     except (http.client.HTTPException, ConnectionError, BrokenPipeError) as e:
         STATS["transport_errors"] += 1
-        raise TransportError(f"relay ka jawab beech me toota: {e!r}")
+        raise TransportError(f"jawab beech me toota: {e!r}")
     except urllib.error.URLError as e:
         STATS["transport_errors"] += 1
-        raise TransportError(f"relay tak nahi pahunche ({relay}): {e.reason}")
+        raise TransportError(f"nahi pahunche ({base}): {e.reason}")
     except (TimeoutError, socket.timeout):
         STATS["transport_errors"] += 1
-        raise TransportError("relay ne samay par jawab nahi diya")
-    except OSError as e:  # ssl/socket ka beech me tootna
+        raise TransportError("samay par jawab nahi diya")
+    except OSError as e:
         STATS["transport_errors"] += 1
-        raise TransportError(f"relay ka judav toota: {e!r}")
+        raise TransportError(f"judav toota: {e!r}")
 
+
+def _request_once(method, path, body=None, timeout_s=45):
+    """Hybrid raasta: /command seedha (Tailscale) pehle, fail/timeout par
+    khud relay. Likhne wala command bhi surakshit hai — wahi _rid jaata
+    hai, PC wahi rid dobara nahi chalata. Baaki raaste (devices/files/
+    routes/result-piece) relay ke hi hain."""
+    global _ROUTE
+    direct = _direct()
+    if direct is not None and path in ("/command", "/health") and route_choice() == "direct":
+        try:
+            status, data = _raw_request(direct, method, path, body, timeout_s)
+            if status == 401 and _relay(required=False) is not None:
+                raise TransportError("direct token galat (401)")
+            STATS["route_direct"] += 1
+            return status, data
+        except TransportError as e:
+            relay = _relay(required=False)
+            if relay is None:
+                raise
+            _ROUTE = "relay"
+            STATS["route_switches"] += 1
+            print(f"seedha raasta fail ({e}) — relay par gir gaya, wahi command wahi rid se",
+                  file=sys.stderr)
+            if isinstance(body, dict) and isinstance(body.get("args"), dict):
+                body = {**body, "args": {**body["args"], "_route": "relay"}}
+            STATS["route_relay"] += 1
+            return _raw_request(relay, method, path, body, timeout_s)
+    relay = _relay(required=False)
+    if relay is None:
+        if direct is not None and path in ("/command", "/health"):
+            STATS["route_direct"] += 1
+            return _raw_request(direct, method, path, body, timeout_s)
+        fail("ye raasta relay maangta hai — HARKDESKTOP_RELAY set karo", 2)
+    STATS["route_relay"] += 1
+    return _raw_request(relay, method, path, body, timeout_s)
 
 def _parse_json(raw, status, fallback_error=None, strict=False):
     try:
@@ -270,7 +346,10 @@ def relay_features():
         _RELAY_FEATURES = set()
         if os.environ.get("HARKDESKTOP_RELAY_PIECES", "auto") != "off":
             try:
-                status, data = _request_once("GET", "/health", None, 10)
+                relay = _relay(required=False)
+                if relay is None:
+                    return _RELAY_FEATURES
+                status, data = _raw_request(relay, "GET", "/health", None, 10)
                 if status == 200 and isinstance(data.get("features"), list):
                     _RELAY_FEATURES = set(data["features"])
             except TransportError:
@@ -440,6 +519,7 @@ def send_command(device, cmd, args, timeout_ms=None):
 def _body(device, cmd, args, timeout_ms=None):
     args = dict(args or {})
     args.setdefault("_agent", AGENT)
+    args["_route"] = route_choice()
     body = {"device": device, "cmd": cmd, "args": args}
     if "result-pieces" in relay_features():
         args.setdefault("_pieces", "relay")  # relay khud rakhega; PC sirf bahut bada ho tab
@@ -1132,6 +1212,20 @@ def cmd_vtype(args):
     print_json(send_command(device, "vtype", vtype_args))
 
 
+def cmd_notify(args):
+    need(args, 2, 'notify <pc> [--title ..] [--url https://..] <text...>')
+    device, rest = args[0], list(args[1:])
+    body = {}
+    while rest and rest[0] in ("--title", "--url"):
+        need(rest, 2, f"notify {rest[0]} <value>")
+        body[rest[0][2:]] = rest[1]
+        rest = rest[2:]
+    if not rest:
+        fail("notify ke liye text chahiye", 2)
+    body["text"] = " ".join(rest)
+    print_json(send_command(device, "notify", body))
+
+
 def cmd_ask(args):
     need(args, 2, 'ask <pc> "<sawaal>"')
     print_json(send_command(args[0], "ask", {"question": " ".join(args[1:])}, timeout_ms=60000))
@@ -1309,6 +1403,7 @@ COMMANDS = {
     "focus": cmd_focus,
     "status": cmd_status,
     "plan": cmd_plan,
+    "notify": cmd_notify,
     "ask": cmd_ask,
     "map": cmd_map,
     "board": cmd_board,
