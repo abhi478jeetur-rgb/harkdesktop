@@ -399,6 +399,66 @@ public static class SelfTest
             return (r["notified"]?.GetValue<bool>() == true && code == "bad_args", $"notified={r["notified"]}, galat-url={code}");
         });
 
+        Check("v0.6.4 seedha raasta TcpListener: health, command, galat token 401", () =>
+        {
+            var dcfg = new Config
+            {
+                Name = "selftest-direct", DirectPort = 18791,
+                DirectBind = "127.0.0.1", DirectToken = "selftest-token",
+            };
+            DirectServer.Start(dcfg, handler);
+            Thread.Sleep(400);
+            using var http = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+            http.DefaultRequestHeaders.Authorization =
+                new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", "selftest-token");
+            var health = http.GetStringAsync("http://127.0.0.1:18791/health").GetAwaiter().GetResult();
+            using var body = new System.Net.Http.StringContent(
+                "{\"cmd\":\"status\",\"args\":{\"_agent\":\"DirectTest\"}}",
+                System.Text.Encoding.UTF8, "application/json");
+            var resp = http.PostAsync("http://127.0.0.1:18791/command", body).GetAwaiter().GetResult();
+            var text = resp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+            using var bad = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+            bad.DefaultRequestHeaders.Authorization =
+                new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", "galat");
+            var badResp = bad.GetAsync("http://127.0.0.1:18791/health").GetAwaiter().GetResult();
+            var board = Cmd("board", new JsonObject { ["_agent"] = "DirectTest" });
+            var route = (board["agents"] as JsonArray)!
+                .Select(n => n!.AsObject())
+                .FirstOrDefault(a => a["agent"]?.GetValue<string>() == "DirectTest")?["route"]?.GetValue<string>();
+            return (health.Contains("direct-route") && resp.IsSuccessStatusCode
+                    && text.Contains(Program.Version)
+                    && (int)badResp.StatusCode == 401 && route == "direct",
+                $"health ok, command {(int)resp.StatusCode}, galat token {(int)badResp.StatusCode}, route={route}");
+        });
+
+        Check("v0.6.4 task list: plan se panel/board tak, tick ginti sahi", () =>
+        {
+            Cmd("plan", new JsonObject
+            {
+                ["_agent"] = "TaskAgent", ["doing"] = "task parakh",
+                ["tasks"] = new JsonArray(
+                    new JsonObject { ["text"] = "pehla kaam", ["done"] = true },
+                    new JsonObject { ["text"] = "dusra kaam jo thoda lamba hai taaki wrap bhi parkha jaaye panel me", ["done"] = false },
+                    new JsonObject { ["text"] = "teesra kaam", ["done"] = false }),
+            });
+            var board = Cmd("board", new JsonObject { ["_agent"] = "TaskAgent" });
+            var me = (board["agents"] as JsonArray)!.Select(n => n!.AsObject())
+                .First(a => a["agent"]?.GetValue<string>() == "TaskAgent");
+            using var panel = new ActivityPanel(() => true, () => false, () => { });
+            panel.ShowAt(null);
+            for (var i = 0; i < 6; i++) { Application.DoEvents(); Thread.Sleep(50); }
+            var outDir = Path.GetDirectoryName(Path.GetFullPath(
+                Environment.GetEnvironmentVariable("HARK_SELFTEST_OUT") ?? "selftest.json"))!;
+            using (var b = new Bitmap(panel.Width, panel.Height))
+            {
+                panel.DrawToBitmap(b, new Rectangle(0, 0, b.Width, b.Height));
+                b.Save(Path.Combine(outDir, "panel-tasks.png"), System.Drawing.Imaging.ImageFormat.Png);
+            }
+            return (me["tasks_total"]?.GetValue<int>() == 3
+                    && me["tasks_done"]?.GetValue<int>() == 1 && panel.Visible,
+                $"tasks {me["tasks_done"]}/{me["tasks_total"]}, panel h={panel.Height}");
+        });
+
         Check("v0.6.3 gol Stop button khidki par dikhta hai", () =>
         {
             using var stop = new StopButton("selftest");
