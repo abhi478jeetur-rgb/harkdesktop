@@ -97,7 +97,9 @@ public sealed class CommandHandler : ICommandExecutor
         {
             if (args["note"]?.GetValue<string>() is { Length: > 0 } note)
                 Agents.AddNote(agent, note);
-            return Agents.BoardJson(agent);
+            var board = Agents.BoardJson(agent);
+            board["alerts"] = WindowWatch.Check(); // popup/bigad ki khabar
+            return board;
         }
         // Agent apni soch batata hai — Pause me bhi chalta hai (sirf panel badalta hai).
         if (cmd is "plan" or "narrate") return Plan(args, agent);
@@ -232,7 +234,8 @@ public sealed class CommandHandler : ICommandExecutor
         ["agents_active"] = Agents.Active().Count,
         ["features"] = new JsonArray("pieces-v2", "parallel", "leases", "board", "agent-pause",
             "verified-focus", "verified-type", "ocr-verify", "uwp-inner", "tile", "desktop-shot",
-            "window-lock", "virtual-input", "foreground-guard"),
+            "window-lock", "virtual-input", "foreground-guard", "popup-alerts",
+            "direct-route", "fast-screenshot"),
         ["locks"] = new JsonArray(WindowLocks.Snapshot().Select(l => (JsonNode)new JsonObject
         {
             ["window"] = l.Label, ["holder"] = l.Agent, ["handle"] = l.Handle,
@@ -248,6 +251,7 @@ public sealed class CommandHandler : ICommandExecutor
         // Background chaal: window/process do to pattern se bina focus chhine.
         ["background"] = "pattern",
         ["panel"] = "plan command se goal/doing/not_doing/next/using bhejo",
+        ["alerts"] = WindowWatch.Check(),
     };
 
     private void EnsureUsable(ScreenReader.Snapshot snap)
@@ -1067,7 +1071,7 @@ public sealed class CommandHandler : ICommandExecutor
             }
             arr.Add(o);
         }
-        return new JsonObject { ["windows"] = arr };
+        return new JsonObject { ["windows"] = arr, ["alerts"] = WindowWatch.Check() };
     }
 
     // Focus: "saamne aa gayi" sirf JAANCH ke baad. Pehle bina jaanch ke ye note
