@@ -23,6 +23,7 @@ public sealed class CommandHandler : ICommandExecutor
     private readonly Action<int, int, bool> _onMarker; // click/type nishaan (x, y, typing)
     public Action<Point, int>? OnGlide;                  // agent cursor ko wahan chalao (rukta hai)
     public Action<string, bool>? OnNotify;               // tray khabar (text, galti?)
+    public Action<string, string, string?>? OnToast;     // notify: (title, text, url?)
     private static readonly HashSet<string> WriteCmds = new()
     {
         "tap", "click", "type", "key", "scroll", "open_app", "shell", "batch", "workflow",
@@ -103,6 +104,13 @@ public sealed class CommandHandler : ICommandExecutor
         }
         // Agent apni soch batata hai — Pause me bhi chalta hai (sirf panel badalta hai).
         if (cmd is "plan" or "narrate") return Plan(args, agent);
+        // Malik ko khabar: Pause me bhi jaaye (jawab taiyaar hai jaisi baat).
+        if (cmd == "notify")
+        {
+            if (_cfg.BlockedAgents.Contains(agent, StringComparer.OrdinalIgnoreCase))
+                throw new CommandError("AGENT_REVOKED", $"\"{agent}\" ka haath malik ne band kiya hai");
+            return Notify(args, agent);
+        }
         if (cmd == "screenshot_chunk")
             return ShotStore.Chunk(args["shot_id"]?.GetValue<string>() ?? "", args["index"]?.GetValue<int>() ?? -1);
         if (_cfg.BlockedAgents.Contains(agent, StringComparer.OrdinalIgnoreCase))
@@ -111,6 +119,7 @@ public sealed class CommandHandler : ICommandExecutor
             throw new CommandError("READ_ONLY", "malik ne sirf-dekhna (read-only) chalu kiya hai — control band hai");
         Activity.SetAgent(agent);
         Agents.Touch(agent, cmd);
+        if (args["_route"]?.GetValue<string>() is { } route) Agents.SetRoute(agent, route);
         var wasWriting = _writing;
         _writing = WriteCmds.Contains(cmd);
         try
@@ -226,6 +235,23 @@ public sealed class CommandHandler : ICommandExecutor
         };
     }
 
+    // Windows notification: title/text, click par url khule (sirf http/https).
+    private JsonObject Notify(JsonObject args, string agent)
+    {
+        string? S(string k) => args[k]?.GetValue<string>();
+        var text = (S("text") ?? S("message") ?? "").Trim();
+        if (text.Length == 0) throw new CommandError("bad_args", "notify ke liye text chahiye");
+        if (text.Length > 300) text = text[..299] + "…";
+        var title = (S("title") ?? "HarkDesktop").Trim();
+        if (title.Length > 80) title = title[..80];
+        var url = S("url")?.Trim();
+        if (url is { Length: > 0 } && !(url.StartsWith("https://") || url.StartsWith("http://")))
+            throw new CommandError("bad_args", "notify url sirf http/https ho sakta hai");
+        OnToast?.Invoke(title, text, string.IsNullOrEmpty(url) ? null : url);
+        Log.Write($"notify ({agent}): {title} — {text}");
+        return new JsonObject { ["ok"] = true, ["notified"] = true, ["agent"] = agent };
+    }
+
     private JsonObject Status(string agent) => new()
     {
         ["name"] = _cfg.Name,
@@ -235,7 +261,8 @@ public sealed class CommandHandler : ICommandExecutor
         ["features"] = new JsonArray("pieces-v2", "parallel", "leases", "board", "agent-pause",
             "verified-focus", "verified-type", "ocr-verify", "uwp-inner", "tile", "desktop-shot",
             "window-lock", "virtual-input", "foreground-guard", "popup-alerts",
-            "direct-route", "fast-screenshot"),
+            "direct-route", "fast-screenshot", "hybrid-route", "notify",
+            "dark-glass-panel", "agent-border", "stop-button"),
         ["locks"] = new JsonArray(WindowLocks.Snapshot().Select(l => (JsonNode)new JsonObject
         {
             ["window"] = l.Label, ["holder"] = l.Agent, ["handle"] = l.Handle,
