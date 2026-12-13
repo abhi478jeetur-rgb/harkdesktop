@@ -26,10 +26,13 @@ Commands:
                                    baad me padh kar "verified"
   key <pc> ctrl+s                  key combo (enter, esc, alt+tab, ctrl+shift+t...)
   scroll <pc> [up|down] [--ref @e3]
-  screenshot <pc> <outfile> [--window <title> | --process <naam> | --desktop] [--max-width N]
-                                   JPEG tasveer file me; --desktop = poora desktop (saare
-                                   monitor). Har aakar ki tasveer gine hue tukdon me aati
-                                   hai (har tukde ka sha256, gira tukda hi dobara)
+  screenshot <pc> <outfile> [--window <title> | --process <naam> | --desktop]
+             [--full] [--max-width N] [--quality N]
+                                   JPEG tasveer file me. Default CHHOTI tasveer
+                                   (window 800px, desktop 1280px, quality 60) —
+                                   tez aati hai; --full = 1920px quality 85.
+                                   --window = sirf usi tab/khidki ki tasveer.
+                                   Tukdon me aati hai (sha256 jaanch ke saath)
   open <pc> [--background] <app-naam...>
                                    naam se app kholo (path do to path se);
                                    --background = focus chhine bina kholne ki koshish
@@ -130,6 +133,16 @@ def fail(message, code=1):
 
 
 def config():
+    # Seedha raasta (Tailscale/LAN): HARKDESKTOP_DIRECT=http://100.x.x.x:8791
+    # rakho to command relay ki jagah seedha PC jayega (badi file/screenshot
+    # tez). Token tab HARKDESKTOP_DIRECT_TOKEN (PC config wala) chahiye.
+    # Na rakho to purana relay raasta hi default hai — kuch nahi badalta.
+    direct = os.environ.get("HARKDESKTOP_DIRECT", "").strip().rstrip("/")
+    if direct:
+        token = os.environ.get("HARKDESKTOP_DIRECT_TOKEN", "").strip()
+        if not token:
+            fail("HARKDESKTOP_DIRECT ke saath HARKDESKTOP_DIRECT_TOKEN bhi rakho", 2)
+        return direct, token
     relay = (
         os.environ.get("HARKDESKTOP_RELAY", "").strip()
         or os.environ.get("HARKPHONE_RELAY", "").strip()
@@ -172,7 +185,7 @@ STATS = {"requests": 0, "transport_errors": 0, "pieces": 0, "piece_retries": 0,
 # Isliye har bada jawab gine hue tukdon me aata hai. Tukde ka aakar: pehle
 # 3 KB (~4 KB JSON); jo tukda gire sirf wahi dobara, aur do baar gire to
 # 768 B ke chhote hisson me (har hissa < 1,369 B JSON).
-PIECE_WORKERS = max(1, int(os.environ.get("HARKDESKTOP_PIECE_WORKERS", "4")))
+PIECE_WORKERS = max(1, int(os.environ.get("HARKDESKTOP_PIECE_WORKERS", "8")))
 SUB_PIECE = max(256, int(os.environ.get("HARKDESKTOP_SUB_PIECE", "768")))
 
 
@@ -712,10 +725,21 @@ def cmd_screenshot(args):
     if "--desktop" in rest_in:
         rest_in.remove("--desktop")
         extra["desktop"] = True
+    full = "--full" in rest_in
+    if full:
+        rest_in.remove("--full")
+    # Default chhoti tasveer pehle (raftaar); --full par badi.
+    extra["max_width"] = 1920 if full else (1280 if extra.get("desktop") else 800)
+    extra["quality"] = 85 if full else 60
     if "--max-width" in rest_in:
         i = rest_in.index("--max-width")
         need(rest_in, i + 2, "screenshot ... --max-width <px>")
         extra["max_width"] = int(rest_in[i + 1])
+        del rest_in[i:i + 2]
+    if "--quality" in rest_in:
+        i = rest_in.index("--quality")
+        need(rest_in, i + 2, "screenshot ... --quality <30-95>")
+        extra["quality"] = int(rest_in[i + 1])
         del rest_in[i:i + 2]
     target, rest = extract_target(rest_in)
     target.update(extra)
