@@ -13,6 +13,9 @@ namespace HarkDesktop;
 // ---------------------------------------------------------------------------
 public static class Agents
 {
+    // Ek task: text + ho gaya ya nahi. Panel me tick/cross ke saath dikhta hai.
+    public sealed record TaskItem(string Text, bool Done);
+
     public sealed class State
     {
         public string Name = "", Goal = "", Doing = "", NotDoing = "", Next = "", Using = "", Target = "";
@@ -22,8 +25,14 @@ public static class Agents
         public bool Paused;
         public DateTime Last;
         public int Commands;
+        public List<TaskItem> Tasks = new();
 
-        public State Copy() => (State)MemberwiseClone();
+        public State Copy()
+        {
+            var c = (State)MemberwiseClone();
+            c.Tasks = new List<TaskItem>(Tasks);
+            return c;
+        }
     }
 
     private static readonly object Gate = new();
@@ -97,6 +106,24 @@ public static class Agents
         {
             var b = BoardOf(Clean(agent));
             b.Goal = b.Doing = b.NotDoing = b.Next = b.Using = "";
+            b.Tasks.Clear();
+        }
+        Changed?.Invoke();
+    }
+
+    // Agent ki task list (malik ki maang v0.6.4): plan ke saath poori list
+    // aati hai [{text, done}] — jaise-jaise task ho, agent done=true karke
+    // dobara bhejta hai, panel wahi tick/cross karke dikhata hai.
+    public static void SetTasks(string agent, IEnumerable<(string Text, bool Done)> tasks)
+    {
+        lock (Gate)
+        {
+            var b = BoardOf(Clean(agent));
+            b.Tasks = tasks
+                .Select(t => new TaskItem(Clip(t.Text, 140), t.Done))
+                .Where(t => t.Text.Length > 0)
+                .Take(30)
+                .ToList();
         }
         Changed?.Invoke();
     }
@@ -183,6 +210,12 @@ public static class Agents
                 ["goal"] = b.Goal, ["doing"] = b.Doing, ["not_doing"] = b.NotDoing, ["next"] = b.Next,
                 ["window"] = b.Target, ["last_cmd"] = b.LastCmd, ["route"] = b.Route,
                 ["paused"] = b.Paused,
+                ["tasks"] = new JsonArray(b.Tasks.Select(t => (JsonNode)new JsonObject
+                {
+                    ["text"] = t.Text, ["done"] = t.Done,
+                }).ToArray()),
+                ["tasks_done"] = b.Tasks.Count(t => t.Done),
+                ["tasks_total"] = b.Tasks.Count,
                 ["leases"] = new JsonArray(held),
                 ["locks"] = new JsonArray(locked),
                 ["seconds_ago"] = (int)(Now() - b.Last).TotalSeconds,
