@@ -2,7 +2,7 @@ namespace HarkDesktop;
 
 public static class Program
 {
-    public const string Version = "0.6.0";
+    public const string Version = "0.6.1";
 
     [STAThread]
     public static void Main()
