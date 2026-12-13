@@ -1,0 +1,44 @@
+name: Build HarkDesktop (Windows)
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - name: Publish (self-contained, single file)
+        run: >
+          dotnet publish app/HarkDesktop.csproj -c Release -r win-x64
+          --self-contained true
+          -p:PublishSingleFile=true
+          -p:IncludeNativeLibrariesForSelfExtract=true
+          -o publish
+      - name: Zip banao
+        shell: pwsh
+        run: |
+          Copy-Item README.md publish/
+          Compress-Archive -Path publish/* -DestinationPath HarkDesktop-win-x64.zip
+          Get-FileHash HarkDesktop-win-x64.zip -Algorithm SHA256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HarkDesktop-win-x64
+          path: HarkDesktop-win-x64.zip
+      - name: Release (tag par)
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create $env:GITHUB_REF_NAME HarkDesktop-win-x64.zip `
+            --title "HarkDesktop $env:GITHUB_REF_NAME" `
+            --notes "Windows tray app: zip kholo, HarkDesktop.exe chalao, screen par dikha 6-ank jodi-code agent ko batao. PowerShell ijazat default band hai. SmartScreen chetaavni aaye to More info -> Run anyway (app abhi unsigned hai)."
