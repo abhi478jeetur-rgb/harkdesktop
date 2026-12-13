@@ -171,6 +171,8 @@ public sealed class ActivityPanel : Form
         _revokeRect, _readRect, _updateRect, _minRect, _gearRect, _gripRect, _jumpRect,
         _toolsRect, _folderRect, _logRect, _unblockRect;
     private readonly List<(Rectangle Rect, string Agent)> _agentRects = new();
+    private readonly List<(Rectangle Rect, string Agent)> _taskRects = new();
+    private readonly HashSet<string> _tasksClosed = new(StringComparer.OrdinalIgnoreCase);
     private bool _compact, _settings, _resizing;
     private string _resizeEdge = "";      // l/r/b/bl/br — har disha me chhota-bada
     private Rectangle _resizeStart;
@@ -429,9 +431,13 @@ public sealed class ActivityPanel : Form
             var ro = ReadOnlyState?.Invoke() ?? false;
             var x = Pad;
             var agentText = Activity.Agent.Length > 0 ? "Agent: " + Activity.Agent : "Agent: —";
-            TextRenderer.DrawText(g, agentText, small, new Point(x, y + 3), Theme.PanelMuted);
-            x += TextRenderer.MeasureText(agentText, small).Width + 8;
-            _readRect = new Rectangle(x, y, ro ? 92 : 74, 22);
+            var pillW = ro ? 96 : 78;
+            var agentW = Math.Min(TextRenderer.MeasureText(agentText, small).Width,
+                Math.Max(40, W - Pad * 2 - pillW - 8));
+            TextRenderer.DrawText(g, agentText, small, new Rectangle(x, y + 3, agentW, 16),
+                Theme.PanelMuted, TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
+            x += agentW + 8;
+            _readRect = new Rectangle(x, y, pillW, 22);
             Pill(g, _readRect, ro ? "Sirf-dekhna ✓" : "Sirf-dekhna", ro ? Theme.Warning : Theme.PanelCard2);
             if (Permission.LeaseActive)
             {
@@ -443,13 +449,15 @@ public sealed class ActivityPanel : Form
         }
         y += 30;
 
-        if (_settings) return SettingsView(g, draw, y, inner);
+        if (_settings) { _agentRects.Clear(); _taskRects.Clear(); return SettingsView(g, draw, y, inner); }
 
         // Kai agent saath: har agent ka APNA hissa (naam, rang, lakshya, abhi,
-        // aage, kis window me, lease) + apna "Roko/Chalao" — malik ek agent ko
-        // rok sake, baaki chalte rahein.
+        // aage, kis window me, lease, task list) + apna "Roko/Chalao" — malik
+        // ek agent ko rok sake, baaki chalte rahein. Text wrap hota hai, kata
+        // nahi (v0.6.4: pehle ek line me kat jata tha).
         var agents = Activity.ActiveAgents();
         _agentRects.Clear();
+        _taskRects.Clear();
         var multi = agents.Count > 1;
         if (multi)
         {
@@ -469,9 +477,13 @@ public sealed class ActivityPanel : Form
                 var lease = leases.FirstOrDefault(l => l.Agent.Equals(a.Name, StringComparison.OrdinalIgnoreCase));
                 if (lease.Agent != null) rows.Add(("Lease", $"{lease.Label} ({lease.SecondsLeft}s)"));
                 if (a.Route.Length > 0) rows.Add(("Raasta", a.Route == "direct" ? "seedha (Tailscale)" : "relay"));
-                var h = 30 + rows.Count * 17 + 6;
+                var textW = inner - 92;
+                var rowH = rows.Select(r => Math.Max(17,
+                    TextRenderer.MeasureText(g, r.Text, bf, new Size(textW, 300), TextFormatFlags.WordBreak).Height + 2)).ToList();
+                var tasksH = TasksHeight(g, a, inner - 38);
+                var h = 30 + rowH.Sum() + tasksH + 6;
                 var rect = new Rectangle(Pad, y, inner, h);
-                var btn = new Rectangle(rect.Right - 12 - 64, rect.Top + 6, 64, 20);
+                var btn = new Rectangle(rect.Right - 12 - 64, rect.Top + 6, 64, 22);
                 _agentRects.Add((btn, a.Name));
                 if (draw)
                 {
@@ -485,14 +497,19 @@ public sealed class ActivityPanel : Form
                         TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
                     Pill(g, btn, a.Paused ? "Chalao" : "Roko", a.Paused ? Theme.PanelAccent : Theme.PanelCard2);
                     var ry = rect.Top + 28;
-                    foreach (var (label, text) in rows)
+                    for (var i = 0; i < rows.Count; i++)
                     {
-                        TextRenderer.DrawText(g, label, lf, new Point(rect.Left + 26, ry + 2), Theme.PanelMuted);
-                        TextRenderer.DrawText(g, text, bf, new Rectangle(rect.Left + 80, ry, inner - 92, 16),
-                            label == "Abhi" && a.Paused ? Theme.Warning : Theme.PanelText,
-                            TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
-                        ry += 17;
+                        TextRenderer.DrawText(g, rows[i].Label, lf, new Point(rect.Left + 26, ry + 2), Theme.PanelMuted);
+                        TextRenderer.DrawText(g, rows[i].Text, bf, new Rectangle(rect.Left + 80, ry, textW, rowH[i]),
+                            rows[i].Label == "Abhi" && a.Paused ? Theme.Warning : Theme.PanelText,
+                            TextFormatFlags.WordBreak);
+                        ry += rowH[i];
                     }
+                    DrawTasks(g, a, rect.Left + 26, ry, inner - 38);
+                }
+                else if (a.Tasks.Count > 0)
+                {
+                    _taskRects.Add((new Rectangle(Pad + 26, y + 30 + rowH.Sum(), inner - 38, 20), a.Name));
                 }
                 y += h + 6;
             }
@@ -515,6 +532,29 @@ public sealed class ActivityPanel : Form
             var doing = Activity.Doing.Length > 0 ? Activity.Doing
                 : working ? "Command chal raha hai…" : "Kuch nahi — agent ke agle kadam ka intezaar";
             y = Section(g, draw, y, inner, "ABHI KYA KAR RAHA HAI", doing, Theme.PanelText, Theme.PanelAccent);
+
+            // Ek agent ho tab bhi uski task list dikhe.
+            var me = agents.FirstOrDefault(a => a.Name.Equals(Activity.Agent, StringComparison.OrdinalIgnoreCase))
+                     ?? agents.FirstOrDefault();
+            if (me is { Tasks.Count: > 0 })
+            {
+                var th = TasksHeight(g, me, inner - 24) + 12;
+                if (draw)
+                {
+                    var rect = new Rectangle(Pad, y, inner, th);
+                    using var path = Theme.Rounded(rect, 10);
+                    using var fill = new SolidBrush(Theme.PanelCard);
+                    g.FillPath(fill, path);
+                    using var bar = new SolidBrush(Theme.AgentColor(me.Name));
+                    g.FillRectangle(bar, rect.Left, rect.Top + 8, 3, rect.Height - 16);
+                    DrawTasks(g, me, rect.Left + 12, rect.Top + 6, inner - 24);
+                }
+                else
+                {
+                    _taskRects.Add((new Rectangle(Pad + 12, y + 6, inner - 24, 20), me.Name));
+                }
+                y += th + 8;
+            }
 
             // Kahaan + kya istemal
             var where = Activity.TargetApp.Length > 0 ? Activity.TargetApp : "—";
@@ -620,20 +660,30 @@ public sealed class ActivityPanel : Form
         using var bf = new Font("Segoe UI", 9f);
         void Row(string label, string value, ref Rectangle btn, string btnText, Color fill)
         {
+            // Text poora dikhe, kate nahi: button ki chaudai pehle naapo,
+            // bachi jagah me value wrap ho, card lambai usi hisaab se.
+            var bw = TextRenderer.MeasureText(btnText, bf).Width + 24;
+            var valueW = Math.Max(80, inner - 24 - bw - 10);
+            var vh = TextRenderer.MeasureText(g, value, bf, new Size(valueW, 300),
+                TextFormatFlags.WordBreak).Height;
+            var cardH = Math.Max(48, 30 + vh);
             if (draw)
             {
-                var rect = new Rectangle(Pad, y, inner, 48);
+                var rect = new Rectangle(Pad, y, inner, cardH);
                 using var path = Theme.Rounded(rect, 10);
                 using var f = new SolidBrush(Theme.PanelCard);
                 g.FillPath(f, path);
                 TextRenderer.DrawText(g, label, lf, new Point(rect.Left + 12, rect.Top + 7), Theme.PanelMuted);
-                TextRenderer.DrawText(g, value, bf, new Rectangle(rect.Left + 12, rect.Top + 22, inner - 130, 18),
-                    Theme.PanelText, TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
-                var bw = TextRenderer.MeasureText(btnText, bf).Width + 22;
-                btn = new Rectangle(rect.Right - 12 - bw, rect.Top + 13, bw, 22);
+                TextRenderer.DrawText(g, value, bf, new Rectangle(rect.Left + 12, rect.Top + 22, valueW, vh + 2),
+                    Theme.PanelText, TextFormatFlags.WordBreak);
+                btn = new Rectangle(rect.Right - 12 - bw, rect.Top + (cardH - 24) / 2, bw, 24);
                 Pill(g, btn, btnText, fill);
             }
-            y += 56;
+            else
+            {
+                btn = new Rectangle(Pad + inner - 12 - bw, y + (cardH - 24) / 2, bw, 24);
+            }
+            y += cardH + 8;
         }
         var up = UpdateText.Length > 0 ? UpdateText : $"v{Program.Version} chal raha hai";
         Row("UPDATE", up, ref _updateRect, UpdateText.StartsWith("Naya") ? "Update karo" : "Update dekho",
@@ -669,6 +719,57 @@ public sealed class ActivityPanel : Form
             TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
     }
 
+    // Task list ki lambai: header (▸/▾ TASK · x/y ho gaye · z bache) +
+    // khuli ho to har task wrap ke saath. Band ho to sirf header.
+    private int TasksHeight(Graphics g, Agents.State a, int width)
+    {
+        if (a.Tasks.Count == 0) return 0;
+        var h = 22;
+        if (_tasksClosed.Contains(a.Name)) return h;
+        using var bf = new Font("Segoe UI", 8.5f);
+        foreach (var t in a.Tasks)
+            h += Math.Max(18, TextRenderer.MeasureText(g, t.Text, bf,
+                new Size(width - 24, 300), TextFormatFlags.WordBreak).Height + 3);
+        return h + 2;
+    }
+
+    // Task list rangna: ho gaya = ✓ + kata hua halka text, bacha = ○.
+    // Header par click = chhota-bada (expand/collapse), rect _taskRects me.
+    private void DrawTasks(Graphics g, Agents.State a, int x, int y, int width)
+    {
+        if (a.Tasks.Count == 0) return;
+        var done = a.Tasks.Count(t => t.Done);
+        var open = !_tasksClosed.Contains(a.Name);
+        _taskRects.Add((new Rectangle(x, y, width, 20), a.Name));
+        using var hf = new Font("Segoe UI Semibold", 8f);
+        var head = $"{(open ? "▾" : "▸")} TASK · {done}/{a.Tasks.Count} ho gaye"
+                   + (done < a.Tasks.Count ? $" · {a.Tasks.Count - done} bache" : " · sab ho gaya ✓");
+        TextRenderer.DrawText(g, head, hf, new Point(x, y + 2),
+            done == a.Tasks.Count ? Theme.Success : Theme.PanelAccent);
+        if (!open) return;
+        using var bf = new Font("Segoe UI", 8.5f);
+        var ty = y + 22;
+        foreach (var t in a.Tasks)
+        {
+            var th = Math.Max(18, TextRenderer.MeasureText(g, t.Text, bf,
+                new Size(width - 24, 300), TextFormatFlags.WordBreak).Height + 3);
+            TextRenderer.DrawText(g, t.Done ? "✓" : "○", bf, new Point(x + 2, ty),
+                t.Done ? Theme.Success : Theme.PanelMuted);
+            TextRenderer.DrawText(g, t.Text, bf, new Rectangle(x + 22, ty, width - 24, th),
+                t.Done ? Theme.PanelMuted : Theme.PanelText, TextFormatFlags.WordBreak);
+            if (t.Done)
+            {
+                // Kata hua: text ki pehli line ke beech se halki line.
+                using var pen = new Pen(Color.FromArgb(140, Theme.PanelMuted), 1f);
+                var tw = Math.Min(width - 24,
+                    TextRenderer.MeasureText(g, t.Text, bf, new Size(width - 24, 300),
+                        TextFormatFlags.WordBreak).Width);
+                g.DrawLine(pen, x + 22, ty + 8, x + 22 + tw, ty + 8);
+            }
+            ty += th;
+        }
+    }
+
     private static int Section(Graphics g, bool draw, int y, int inner, string label,
         string body, Color color, Color? accent)
     {
@@ -677,7 +778,7 @@ public sealed class ActivityPanel : Form
         var textW = inner - 24;
         var size = TextRenderer.MeasureText(g, body, bodyFont, new Size(textW, 400),
             TextFormatFlags.WordBreak);
-        var cardH = 28 + Math.Min(size.Height, 120);
+        var cardH = 28 + size.Height;
         if (draw)
         {
             var rect = new Rectangle(Pad, y, inner, cardH);
@@ -693,8 +794,8 @@ public sealed class ActivityPanel : Form
             }
             TextRenderer.DrawText(g, label, labelFont, new Point(rect.Left + 12, rect.Top + 7), Theme.PanelMuted);
             TextRenderer.DrawText(g, body, bodyFont,
-                new Rectangle(rect.Left + 12, rect.Top + 22, textW, Math.Min(size.Height, 120) + 2),
-                color, TextFormatFlags.WordBreak | TextFormatFlags.EndEllipsis);
+                new Rectangle(rect.Left + 12, rect.Top + 22, textW, size.Height + 2),
+                color, TextFormatFlags.WordBreak);
         }
         return y + cardH + 8;
     }
@@ -706,6 +807,13 @@ public sealed class ActivityPanel : Form
         if (_pauseRect.Contains(e.Location)) { _togglePause(); _dirty = true; return; }
         foreach (var (rect, agent) in _agentRects)
             if (rect.Contains(e.Location)) { Agents.TogglePaused(agent); _dirty = true; Invalidate(); return; }
+        foreach (var (rect, agent) in _taskRects)
+            if (rect.Contains(e.Location))
+            {
+                if (!_tasksClosed.Remove(agent)) _tasksClosed.Add(agent);
+                Relayout();
+                return;
+            }
         if (_yesRect.Contains(e.Location)) { Permission.Answer(1); return; }
         if (_leaseRect.Contains(e.Location)) { Permission.Answer(2); return; }
         if (_noRect.Contains(e.Location)) { Permission.Answer(0); return; }
@@ -747,7 +855,7 @@ public sealed class ActivityPanel : Form
         Cursor = edgeNow is "bl" or "br" ? Cursors.SizeNWSE
             : edgeNow is "l" or "r" ? Cursors.SizeWE
             : edgeNow == "b" ? Cursors.SizeNS
-            : hot.Any(r => r.Contains(e.Location)) || _agentRects.Any(a => a.Rect.Contains(e.Location)) ? Cursors.Hand : Cursors.Default;
+            : hot.Any(r => r.Contains(e.Location)) || _agentRects.Any(a => a.Rect.Contains(e.Location)) || _taskRects.Any(a => a.Rect.Contains(e.Location)) ? Cursors.Hand : Cursors.Default;
         if (_resizing)
         {
             // Screen ke naap se: panel ke andar ke e.X se chaudaai sirf badhti
