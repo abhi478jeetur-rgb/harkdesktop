@@ -223,6 +223,19 @@ public sealed class CommandHandler : ICommandExecutor
         if (args["clear"]?.GetValue<bool>() == true) { Agents.ClearPlan(agent); Activity.Clear(); }
         Activity.SetAgent(agent);
         Activity.SetPlan(S("goal"), S("doing"), S("not_doing"), S("next"), S("using"));
+        // Task list: [{text, done}] — panel me tick/cross, kitne bache dikhe.
+        if (args["tasks"] is JsonArray taskArr)
+        {
+            var tasks = new List<(string, bool)>();
+            foreach (var node in taskArr)
+            {
+                if (node is JsonObject t && t["text"]?.GetValue<string>() is { Length: > 0 } text)
+                    tasks.Add((text, t["done"]?.GetValue<bool>() == true));
+                else if (node?.GetValue<string>() is { Length: > 0 } plain)
+                    tasks.Add((plain, false));
+            }
+            Agents.SetTasks(agent, tasks);
+        }
         if (args["done"]?.GetValue<bool>() == true)
             OnNotify?.Invoke($"{agent}: kaam khatam — " + (S("doing") ?? Agents.Get(agent)?.Goal ?? ""), false);
         if (args["stuck"]?.GetValue<bool>() == true)
@@ -262,7 +275,7 @@ public sealed class CommandHandler : ICommandExecutor
             "verified-focus", "verified-type", "ocr-verify", "uwp-inner", "tile", "desktop-shot",
             "window-lock", "virtual-input", "foreground-guard", "popup-alerts",
             "direct-route", "fast-screenshot", "hybrid-route", "notify",
-            "dark-glass-panel", "agent-border", "stop-button"),
+            "dark-glass-panel", "agent-border", "stop-button", "task-list", "direct-tcp"),
         ["locks"] = new JsonArray(WindowLocks.Snapshot().Select(l => (JsonNode)new JsonObject
         {
             ["window"] = l.Label, ["holder"] = l.Agent, ["handle"] = l.Handle,
@@ -277,7 +290,7 @@ public sealed class CommandHandler : ICommandExecutor
         ["version"] = Program.Version,
         // Background chaal: window/process do to pattern se bina focus chhine.
         ["background"] = "pattern",
-        ["panel"] = "plan command se goal/doing/not_doing/next/using bhejo",
+        ["panel"] = "plan command se goal/doing/not_doing/next/using/tasks bhejo (tasks: [{text, done}])",
         ["alerts"] = WindowWatch.Check(),
     };
 
