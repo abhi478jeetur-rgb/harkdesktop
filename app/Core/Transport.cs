@@ -60,7 +60,7 @@ public static class BigStore
 {
     public static int InlineLimit = 900;      // isse bada jawab lifafe me (helper `_pieces`=true)
     public static int RelayInlineLimit = 256 * 1024; // relay khud rakhta ho ("relay") tab bhi WS seema se neeche
-    public const int DefaultChunk = 3072;     // ek tukda ~4.2 KB JSON
+    public const int DefaultChunk = 8192;     // ek tukda ~11 KB JSON; gire to helper chhote hisso me baantta hai
     public const int MinPiece = 256;
     public const int MaxPiece = 16 * 1024;
     private const int MaxItems = 64;          // 5+ agent x kai bade jawab
