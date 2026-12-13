@@ -26,6 +26,12 @@ public sealed class Config : IRelayIdentity
     public int PanelX { get; set; } = -1;
     public int PanelY { get; set; } = -1;
     public List<string> AllowedFolders { get; set; } = new();
+    // Seedha raasta (Tailscale/LAN): 0 = band (default, relay hi chalega).
+    // Chalu karna ho to DirectPort (jaise 8791) + DirectBind (Tailscale IP
+    // ya 127.0.0.1) + DirectToken rakho; helper me HARKDESKTOP_DIRECT.
+    public int DirectPort { get; set; }
+    public string DirectBind { get; set; } = "127.0.0.1";
+    public string DirectToken { get; set; } = "";
 
     public static string Dir =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "HarkDesktop");
