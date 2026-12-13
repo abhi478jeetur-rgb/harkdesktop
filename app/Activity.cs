@@ -187,7 +187,7 @@ public sealed class ActivityPanel : Form
     private int _contentH;                 // poori saamagri ki lambai
     private const int HeaderH = 52;        // sir sthir, body scroll hoti hai
     public int ContentHeight => _contentH;
-    public int ScrollY { get => _scrollY; set { _scrollY = Math.Max(0, value); Invalidate(); } }
+    public int ScrollY { get => _scrollY; set { _scrollY = Math.Clamp(value, 0, Math.Max(0, _contentH - (Height - HeaderH))); Invalidate(); } }
     private readonly System.Windows.Forms.Timer _snap = new() { Interval = 15 };
     private Point _snapFrom, _snapTo;
     private DateTime _snapStart;
@@ -393,7 +393,7 @@ public sealed class ActivityPanel : Form
             using var small = new Font("Segoe UI", 8.5f);
             var titleW = TextRenderer.MeasureText("Hark Live", title).Width;
             var subLeft = Pad + 26 + titleW;
-            var subRight = W - Pad - 20 - 22 - 22 - 24 - 68 - 4; // Pause pill se pehle ruk jao
+            var subRight = W - Pad - 20 - 22 - 22 - 24 - 76; // Pause pill se pehle ruk jao
             TextRenderer.DrawText(g, "· " + sub, small, new Rectangle(subLeft, y + 2, Math.Max(0, subRight - subLeft), 18),
                 paused ? Theme.Danger : working ? Theme.PanelAccent : Theme.PanelMuted,
                 TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
