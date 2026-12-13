@@ -26,7 +26,7 @@ public sealed class CommandHandler : ICommandExecutor
     private static readonly HashSet<string> WriteCmds = new()
     {
         "tap", "click", "type", "key", "scroll", "open_app", "shell", "batch", "workflow",
-        "focus_window", "file_put", "file_get", "tile",
+        "focus_window", "file_put", "file_get", "tile", "lock", "unlock", "vclick", "vtype",
     };
     private static readonly HashSet<string> ReadCmds = new()
     {
@@ -54,12 +54,36 @@ public sealed class CommandHandler : ICommandExecutor
         Pipeline.Execute(cmd, args, WriteCmds, ExecuteCore);
 
     // Purane selftest/raaste ke liye.
-    public static void ResetLeases() => WindowLeases.Reset();
+    public static void ResetLeases() { WindowLeases.Reset(); WindowLocks.Reset(); }
 
     [ThreadStatic] private static bool _writing;
 
-    private static void ClaimWindow(IntPtr handle, string label) =>
+    // Har write se pehle: dusre ka LOCK hai to LOCKED_BY_OTHER (kaam nahi
+    // hoga), phir 20 s wali lease. Lock lambi baant hai, lease pal-bhar ki.
+    private static void ClaimWindow(IntPtr handle, string label)
+    {
+        WindowLocks.Check((long)handle, Agents.Current, label);
         WindowLeases.Claim((long)handle, Agents.Current, label);
+    }
+
+    // Foreground guard: malik haal me asli input de raha ho to agent saamne
+    // wala kaam (focus/asli mouse-keyboard) na kare. Background raasta
+    // (pattern/PostMessage) isse nahi rukta. force=true malik ki saaf
+    // ijazat par hi (agent khud se na lagaye).
+    [ThreadStatic] private static bool _fgGranted; // is command me malik ne ijazat di
+
+    private static void GuardOwnerBusy(JsonObject args, string what)
+    {
+        if (_fgGranted || args["force"]?.GetValue<bool>() == true) return;
+        var quietMs = Math.Clamp(args["owner_quiet_ms"]?.GetValue<int>() ?? ForegroundGuard.DefaultQuietMs, 0, 60000);
+        var idle = OwnerActivity.IdleMs();
+        if (ForegroundGuard.OwnerBusy(idle, quietMs))
+            throw new CommandError("OWNER_BUSY",
+                $"malik abhi khud kaam kar raha hai ({idle} ms pehle asli input) — {what} roka, " +
+                "focus/cursor nahi chheena. Background raasta (pattern/vclick/vtype) chal sakta hai; " +
+                $"ya {quietMs} ms shaanti ke baad dobara karo",
+                new JsonObject { ["owner_idle_ms"] = idle, ["quiet_ms"] = quietMs });
+    }
 
     // HarkDesktop ki apni khidkiyaan (panel, Pause, badge): agent inhe kabhi
     // nahi dabata — Pause/Update malik ke liye hain.
@@ -112,6 +136,7 @@ public sealed class CommandHandler : ICommandExecutor
 
     private JsonNode ExecuteInner(string cmd, JsonObject args, string agent)
     {
+        _fgGranted = false;
         CheckPaused(agent);
         _onActivity(cmd);
         Log.Write($"command: {cmd}");
@@ -144,6 +169,10 @@ public sealed class CommandHandler : ICommandExecutor
                 "ask" => AskOwner(args),
                 "file_info" => FileInfoCmd(args),
                 "tile" => Tile(args),
+                "lock" => LockCmd(args, agent),
+                "unlock" => UnlockCmd(args, agent),
+                "vclick" => VirtualClick(args),
+                "vtype" => VirtualType(args),
                 _ => throw new CommandError("unknown_cmd", $"ye command nahi hai: {cmd}"),
             };
             ok = true;
@@ -170,6 +199,9 @@ public sealed class CommandHandler : ICommandExecutor
             "list_files" => S("path") ?? "",
             "wait_for" => S("text") ?? "",
             "batch" or "workflow" => $"{(args["steps"] as JsonArray)?.Count ?? 0} kadam",
+            "lock" or "unlock" => S("window") ?? S("process") ?? "",
+            "vclick" => S("text") ?? S("ref") ?? "",
+            "vtype" => S("text") is { } vt ? $"\"{(vt.Length > 30 ? vt[..30] + "…" : vt)}\"" : "",
             _ => S("window") ?? S("process") ?? "",
         };
     }
@@ -199,7 +231,14 @@ public sealed class CommandHandler : ICommandExecutor
         ["agent_paused"] = Agents.IsPaused(agent),
         ["agents_active"] = Agents.Active().Count,
         ["features"] = new JsonArray("pieces-v2", "parallel", "leases", "board", "agent-pause",
-            "verified-focus", "verified-type", "ocr-verify", "uwp-inner", "tile", "desktop-shot"),
+            "verified-focus", "verified-type", "ocr-verify", "uwp-inner", "tile", "desktop-shot",
+            "window-lock", "virtual-input", "foreground-guard"),
+        ["locks"] = new JsonArray(WindowLocks.Snapshot().Select(l => (JsonNode)new JsonObject
+        {
+            ["window"] = l.Label, ["holder"] = l.Agent, ["handle"] = l.Handle,
+            ["seconds_left"] = l.SecondsLeft,
+        }).ToArray()),
+        ["owner_idle_ms"] = OwnerActivity.IdleMs(),
         ["kind"] = "desktop",
         ["os"] = Environment.OSVersion.VersionString,
         ["paused"] = _isPaused(),
@@ -272,10 +311,12 @@ public sealed class CommandHandler : ICommandExecutor
     private void GainForeground(ScreenReader.Snapshot snap, string what, JsonObject args)
     {
         if (!(args["allow_foreground"]?.GetValue<bool>() ?? false)) NeedForeground(what);
+        GuardOwnerBusy(args, what); // malik vyast ho to ijazat ka popup bhi na dikhao
         var agent = Agents.Current;
         Activity.SetPlan(null, null, $"Ijazat ka intezaar: {what}", null, null);
         if (!Permission.Request($"{what} — iske liye \"{snap.Title}\" ko kuch pal saamne laana hoga aur asli mouse/keyboard chalega.", agent))
             throw new CommandError("PERMISSION_DENIED", "malik ne mana kiya — kuch nahi chhua");
+        _fgGranted = true;
         if (!FocusGuard.Bring(snap.Handle))
         {
             var fg = Native.GetForegroundWindow();
@@ -439,8 +480,13 @@ public sealed class CommandHandler : ICommandExecutor
         Log.Write($"posted click nahi chala: {why}");
         if (background || !(args["allow_foreground"]?.GetValue<bool>() ?? false))
             GainForeground(snap, what + $" ({why})", args);
-        else if (!Permission.Request($"{what} — asli mouse chalega ({why}).", Agents.Current))
-            throw new CommandError("PERMISSION_DENIED", "malik ne mana kiya — kuch nahi chhua");
+        else
+        {
+            GuardOwnerBusy(args, what);
+            if (!Permission.Request($"{what} — asli mouse chalega ({why}).", Agents.Current))
+                throw new CommandError("PERMISSION_DENIED", "malik ne mana kiya — kuch nahi chhua");
+            _fgGranted = true;
+        }
         // Asli mouse: ek samay ek agent (InputGate), aur theek click se pehle jaanch.
         lock (InputGate.Lock)
         {
@@ -495,7 +541,7 @@ public sealed class CommandHandler : ICommandExecutor
                 if (Native.GetForegroundWindow() != snap.Handle)
                     throw new CommandError("WRONG_WINDOW", "type se pehle window badal gayi — kuch nahi likha");
                 var (posted, _) = BackgroundInput.Click(snap.Handle, b.Left + b.Width / 2, b.Top + b.Height / 2, false);
-                if (!posted) Input.Click(b.Left + b.Width / 2, b.Top + b.Height / 2);
+                if (!posted) { GuardOwnerBusy(args, "type ke liye click"); Input.Click(b.Left + b.Width / 2, b.Top + b.Height / 2); }
             }
             Thread.Sleep(120);
         }
@@ -553,7 +599,7 @@ public sealed class CommandHandler : ICommandExecutor
             if (background) { GainForeground(snap, "type (ref ke bina keyboard hi raasta hai)", args); background = false; }
             MarkType(null);
         }
-        var typed = KeyboardType(snap.Handle, text, agent);
+        var typed = KeyboardType(snap.Handle, text, agent, args);
         // Baad me padh kar milaan (jahan app padhne de).
         var seen = el != null ? ScreenReader.ReadValue(el) : _screen.FocusedText(snap.Handle);
         bool? verified = seen == null ? null : seen.Contains(text, StringComparison.Ordinal);
@@ -573,8 +619,9 @@ public sealed class CommandHandler : ICommandExecutor
 
     // Keyboard: ek samay ek agent. Har akshar se pehle: Pause? wahi window saamne?
     // Galat window me ek bhi akshar nahi.
-    private int KeyboardType(IntPtr target, string text, string agent)
+    private int KeyboardType(IntPtr target, string text, string agent, JsonObject args)
     {
+        GuardOwnerBusy(args, "keyboard type");
         var typed = 0;
         lock (InputGate.Lock)
         {
@@ -630,6 +677,7 @@ public sealed class CommandHandler : ICommandExecutor
         var (snap, background) = CaptureTarget(args);
         EnsureUsable(snap);
         if (background) GainForeground(snap, $"key \"{keys}\"", args);
+        GuardOwnerBusy(args, $"key \"{keys}\"");
         lock (InputGate.Lock)
         {
             CheckPaused(Agents.Current);
@@ -668,6 +716,7 @@ public sealed class CommandHandler : ICommandExecutor
         {
             "up" => 600, "down" => -600, _ => -600,
         };
+        GuardOwnerBusy(args, "scroll");
         lock (InputGate.Lock)
         {
             CheckPaused(Agents.Current);
@@ -1001,14 +1050,22 @@ public sealed class CommandHandler : ICommandExecutor
     private JsonObject Windows()
     {
         var arr = new JsonArray();
+        var locks = WindowLocks.Snapshot().ToDictionary(l => l.Handle);
         foreach (var w in Native.VisibleWindows().Take(60))
         {
-            arr.Add(new JsonObject
+            var o = new JsonObject
             {
                 ["title"] = w.Title,
                 ["process"] = w.Process,
+                ["handle"] = (long)w.Handle,
                 ["guarded"] = Guard.IsBlocked(w.Process, w.Title),
-            });
+            };
+            if (locks.TryGetValue((long)w.Handle, out var l))
+            {
+                o["locked_by"] = l.Agent;
+                o["lock_seconds_left"] = l.SecondsLeft;
+            }
+            arr.Add(o);
         }
         return new JsonObject { ["windows"] = arr };
     }
@@ -1024,6 +1081,8 @@ public sealed class CommandHandler : ICommandExecutor
         GuardOwn(match.Handle);
         ClaimWindow(match.Handle, match.Title);
         CheckPaused(Agents.Current);
+        if (Native.GetForegroundWindow() != match.Handle)
+            GuardOwnerBusy(args, $"\"{match.Title}\" saamne laana");
         if (!FocusGuard.Bring(match.Handle))
         {
             var fg = Native.GetForegroundWindow();
@@ -1034,6 +1093,199 @@ public sealed class CommandHandler : ICommandExecutor
         var res = AfterAction($"window saamne aayi (jaanch ke baad pakka): {match.Title}", match.Handle);
         res["verified"] = Native.GetForegroundWindow() == match.Handle;
         return res;
+    }
+
+    // Window chunna lock/unlock ke liye: handle (windows suchi se), ya
+    // window/process naam, ya kuch na do to saamne wali.
+    private Native.WindowInfo ResolveWindowArg(JsonObject args)
+    {
+        Native.WindowInfo w;
+        var handle = args["handle"]?.GetValue<long>() ?? args["hwnd"]?.GetValue<long>();
+        if (handle is long h)
+            w = Native.VisibleWindows().FirstOrDefault(x => (long)x.Handle == h)
+                ?? throw new CommandError("not_found", $"handle {h} wali window ab nahi hai — windows suchi dobara dekho");
+        else if (args["window"] != null || args["process"] != null || args["title"] != null)
+            w = FindWindow(args["window"]?.GetValue<string>() ?? args["title"]?.GetValue<string>(),
+                args["process"]?.GetValue<string>());
+        else
+        {
+            var fg = Native.GetForegroundWindow();
+            w = Native.VisibleWindows().FirstOrDefault(x => x.Handle == fg)
+                ?? throw new CommandError("no_window", "saamne koi window nahi hai — window/process/handle do");
+        }
+        if (Guard.IsBlocked(w.Process, w.Title) || Guard.IsUac(w.Process))
+            throw new CommandError("GUARD_BLOCKED", $"\"{w.Title}\" par haath band hai");
+        GuardOwn(w.Handle);
+        return w;
+    }
+
+    // LOCK: kaam shuru se pehle apni window baant lo. Dusre ka lock ho to
+    // LOCKED_BY_OTHER. Apna lock dobara lock karne se taaza (renew) hota hai.
+    private JsonObject LockCmd(JsonObject args, string agent)
+    {
+        var w = ResolveWindowArg(args);
+        var minutes = args["minutes"]?.GetValue<int>() ?? WindowLocks.DefaultMinutes;
+        var r = WindowLocks.Acquire((long)w.Handle, agent, w.Title, minutes);
+        Agents.SetTarget(agent, (long)w.Handle, w.Title);
+        Log.Write($"lock: \"{agent}\" ne \"{w.Title}\" lock kiya ({r.SecondsLeft}s)");
+        return new JsonObject
+        {
+            ["ok"] = true,
+            ["locked"] = true,
+            ["renewed"] = r.Renewed,
+            ["window"] = w.Title,
+            ["process"] = w.Process,
+            ["handle"] = (long)w.Handle,
+            ["holder"] = agent,
+            ["seconds_left"] = r.SecondsLeft,
+            ["note"] = $"\"{w.Title}\" ab \"{agent}\" ki hai — dusra agent is par likhega to LOCKED_BY_OTHER milega; " +
+                       "padhna sab kar sakte hain, malik ka haath isse bandha nahi",
+        };
+    }
+
+    private JsonObject UnlockCmd(JsonObject args, string agent)
+    {
+        if (args["all"]?.GetValue<bool>() == true)
+        {
+            WindowLocks.ReleaseAll(agent);
+            return new JsonObject { ["ok"] = true, ["unlocked"] = "all", ["holder"] = agent,
+                ["note"] = $"\"{agent}\" ke saare lock khul gaye" };
+        }
+        var w = ResolveWindowArg(args);
+        var was = WindowLocks.Release((long)w.Handle, agent, w.Title);
+        return new JsonObject
+        {
+            ["ok"] = true,
+            ["unlocked"] = was,
+            ["window"] = w.Title,
+            ["handle"] = (long)w.Handle,
+            ["note"] = was ? $"\"{w.Title}\" ka lock khul gaya" : $"\"{w.Title}\" par lock tha hi nahi",
+        };
+    }
+
+    // Virtual click: SIRF PostMessage raasta — asli cursor/focus kabhi nahi
+    // chhinta, aur na chale to saaf error (foreground fallback nahi).
+    // verified: screen badla to true; na badla to null (asar dikha nahi —
+    // click laga ya nahi, pakka nahi; dobara andha click mat karo).
+    private JsonObject VirtualClick(JsonObject args)
+    {
+        var (snap, background) = CaptureTarget(args);
+        EnsureUsable(snap);
+        int x, y;
+        string what;
+        if (args["ref"]?.GetValue<string>() is string mapRef && ScreenMap.IsMapRef(mapRef))
+        {
+            var item = ScreenMap.Verify(mapRef, snap.Handle);
+            x = item.Bounds.Left + item.Bounds.Width / 2;
+            y = item.Bounds.Top + item.Bounds.Height / 2;
+            what = $"{mapRef} (\"{item.Text}\")";
+        }
+        else if (args["ref"]?.GetValue<string>() is string refName)
+        {
+            var el = _screen.ResolveRef(refName, snap.Handle);
+            var rect = el.BoundingRectangle;
+            x = (int)(rect.Left + rect.Width / 2);
+            y = (int)(rect.Top + rect.Height / 2);
+            what = $"\"{SafeName(el)}\"";
+        }
+        else if (args["text"]?.GetValue<string>() is string text)
+        {
+            var el = _screen.FindByText(snap, text)
+                ?? throw new CommandError("not_found", $"\"{text}\" screen par nahi mila");
+            var rect = el.BoundingRectangle;
+            x = (int)(rect.Left + rect.Width / 2);
+            y = (int)(rect.Top + rect.Height / 2);
+            what = $"\"{text}\"";
+        }
+        else if (args["x"] != null && args["y"] != null)
+        {
+            x = args["x"]!.GetValue<int>();
+            y = args["y"]!.GetValue<int>();
+            if (Native.GetWindowRectPublic(snap.Handle, out var wr) && !wr.Contains(x, y))
+                throw new CommandError("OUT_OF_WINDOW", $"({x},{y}) \"{snap.Title}\" ke bahar hai — click nahi kiya");
+            what = $"({x},{y})";
+        }
+        else throw new CommandError("bad_args", "vclick ke liye ref, text ya x/y chahiye");
+
+        Glide(x, y);
+        var right = args["right"]?.GetValue<bool>() ?? false;
+        var fgBefore = Native.GetForegroundWindow();
+        var (ok, why, childClass) = BackgroundInput.ClickEx(snap.Handle, x, y, right);
+        if (!ok)
+            throw new CommandError("VIRTUAL_CLICK_FAILED",
+                $"virtual click nahi chala: {why} — kuch nahi chhua. " +
+                "Is window ke liye tap (pattern) ya ijazat ke saath foreground raasta lo",
+                new JsonObject { ["child_class"] = childClass, ["window"] = snap.Title });
+        _onMarker(x, y, false);
+        var res = AfterAction($"virtual click bheja: {what} (PostMessage, cursor/focus nahi hila)", snap.Handle);
+        var changed = ScreenChanged(snap.Lines, res);
+        res["method"] = "postmessage";
+        res["posted"] = true;
+        res["child_class"] = childClass;
+        res["background"] = background;
+        res["focus_kept"] = Native.GetForegroundWindow() == fgBefore;
+        res["verified"] = changed ? true : null;
+        if (!changed)
+            res["note"] = $"virtual click bheja: {what} — PAR screen par badlaav nahi dikha; " +
+                          "asar hua ya nahi pakka nahi, pehle screen dekho, andha dobara click mat karo";
+        return res;
+    }
+
+    // Virtual type: editor child par WM_CHAR. Value-set (type) se alag ye
+    // akshar-akshar bhejta hai (append jaisa vyavhaar, caret jahan ho).
+    // verified padh kar: text dikha to true, nahi dikha to false/null imaandaar.
+    private JsonObject VirtualType(JsonObject args)
+    {
+        var text = args["text"]?.GetValue<string>()
+            ?? throw new CommandError("bad_args", "vtype ke liye text chahiye");
+        var (snap, background) = CaptureTarget(args);
+        EnsureUsable(snap);
+        AutomationElement? el = null;
+        if (args["ref"]?.GetValue<string>() is string refName && !ScreenMap.IsMapRef(refName))
+        {
+            el = _screen.ResolveRef(refName, snap.Handle);
+            var isPassword = false;
+            try { isPassword = el.Properties.IsPassword.ValueOrDefault; } catch { }
+            if (isPassword)
+                throw new CommandError("GUARD_BLOCKED",
+                    "password field me main type nahi karunga — password PC wala khud bharega");
+        }
+        else el = _screen.SingleEditor(snap);
+        var fgBefore = Native.GetForegroundWindow();
+        var (ok, why, childClass, posted) = BackgroundInput.TypeText(snap.Handle, text);
+        if (!ok && posted == 0)
+            throw new CommandError("VIRTUAL_TYPE_FAILED",
+                $"virtual type nahi chala: {why} — kuch nahi likha. " +
+                "Is window ke liye type (value-set) ya ijazat ke saath keyboard raasta lo",
+                new JsonObject { ["child_class"] = childClass, ["window"] = snap.Title });
+        Thread.Sleep(250);
+        var seen = el != null ? ScreenReader.ReadValue(el) : _screen.FocusedText(snap.Handle);
+        bool? verified = seen == null ? null : seen.Contains(text, StringComparison.Ordinal);
+        var note = verified switch
+        {
+            true => "virtual type ho gaya (WM_CHAR, padh kar pakka; cursor/focus nahi hila)",
+            false => "virtual type bheja (WM_CHAR) — PAR padh kar mel NAHI khaya; dobara mat bhejo, pehle screen dekho",
+            _ => "virtual type bheja (WM_CHAR); app ne padhne nahi diya — screen se pakka karo",
+        };
+        if (!ok) note += $" — {why}";
+        var res = AfterAction(note, snap.Handle);
+        res["method"] = "postmessage";
+        res["posted_chars"] = posted;
+        res["child_class"] = childClass;
+        res["background"] = background;
+        res["focus_kept"] = Native.GetForegroundWindow() == fgBefore;
+        res["verified"] = verified;
+        if (verified == false && seen != null) res["seen_tail"] = seen.Length > 80 ? seen[^80..] : seen;
+        return res;
+    }
+
+    private static bool ScreenChanged(List<string> before, JsonObject after)
+    {
+        if (after["lines"] is not JsonArray lines) return false;
+        static string Strip(string l) { var i = l.IndexOf(' '); return i > 0 ? l[(i + 1)..] : l; }
+        var b = before.Select(Strip).ToHashSet();
+        var a = lines.Select(l => Strip(l?.GetValue<string>() ?? "")).ToHashSet();
+        return !b.SetEquals(a);
     }
 
     // Khidkiyaan sajana: barabar aakaar, tay jagah, koi kisi ko na dhake. Malik
