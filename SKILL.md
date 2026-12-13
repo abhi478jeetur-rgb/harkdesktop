@@ -499,4 +499,10 @@ alert dikhe to aage badhne se pehle screen dekho. Seedha raasta
 (Tailscale IP)+`DirectToken` rakho, helper me
 `HARKDESKTOP_DIRECT=http://<tailscale-ip>:<port>` aur
 `HARKDESKTOP_DIRECT_TOKEN=...` — command relay ki jagah seedha PC jayega
-(badi file/screenshot tez). Na rakho to relay hi default hai.
+(badi file/screenshot tez). **Hybrid (v0.6.3):** direct rakha ho to helper
+pehle seedha raasta parakhta hai, fail/timeout par khud relay par gir
+jaata hai (wahi `_rid`, dohra kaam nahi); `board` me har agent ka
+`route` (direct/relay) dikhta hai. Na rakho to relay hi default hai.
+**Notify:** `notify <pc> [--title ..] [--url https://..] <text>` — PC par
+Windows notification, click par URL khulta hai; malik chat me na ho tab
+jawab ki khabar ke liye, har baar nahi.
