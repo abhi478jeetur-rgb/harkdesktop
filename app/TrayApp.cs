@@ -192,11 +192,16 @@ public sealed class TrayApp : ApplicationContext
                     _stops[a.Name] = stop = new StopButton(a.Name);
                     Own(stop);
                 }
-                // Kinara sirf saamne/focus wali khidki par: agent background
-                // me kaam kare, khidki saamne na ho to rangin kinara NA dikhe.
-                if (a.Paused || !IsFront(h)) glow.Stop();
-                else glow.Track(h, $"{a.Name} kaam kar raha hai", Theme.AgentColor(a.Name));
-                stop.Place(r, a.Paused);
+                // Kinara AUR laal Stop button sirf saamne/front khidki par:
+                // tab saamne khula na ho to dono gayab (malik ki screenshot
+                // se pakka — background tab par ghera+Stop dikh raha tha).
+                if (!IsFront(h)) { glow.Stop(); stop.HideButton(); }
+                else
+                {
+                    if (a.Paused) glow.Stop();
+                    else glow.Track(h, $"{a.Name} kaam kar raha hai", Theme.AgentColor(a.Name));
+                    stop.Place(r, a.Paused);
+                }
                 seen.Add(a.Name);
             }
             foreach (var (name, badge) in _badges)
