@@ -167,14 +167,14 @@ public sealed class CursorHint : PillForm
         {
             _agent = agent;
             if (!Visible) ShowNoActivate();
-            DrawPill($"{agent} yahan kaam kar raha hai — rokna ho to gol Stop button dabayein",
+            DrawPill($"{agent} yahan kaam kar raha hai — control lena hai to laal Stop dabao",
                 Theme.AgentColor(agent), Color.FromArgb(240, Theme.Bg), Theme.Text, 8f);
         }
         var p = new Point(cursor.X + 18, cursor.Y + 20);
         if (Math.Abs(p.X - Left) + Math.Abs(p.Y - Top) > 2)
         {
             Location = p;
-            DrawPill($"{agent} yahan kaam kar raha hai — rokna ho to gol Stop button dabayein",
+            DrawPill($"{agent} yahan kaam kar raha hai — control lena hai to laal Stop dabao",
                 Theme.AgentColor(agent), Color.FromArgb(240, Theme.Bg), Theme.Text, 8f);
         }
     }
@@ -209,8 +209,28 @@ public sealed class FullscreenPill : PillForm
     }
 }
 
-// Malik ka asli click agent ko NAHI rokta (malik ka faisla: rukna sirf gol
-// Stop button se). Ye hook sirf malik ke asli input ka samay likhta hai.
+// Malik ka pakka niyam (2026-12-13 raat, sudhaar ke baad): agent jis
+// tab/application me kaam kare, malik wahan kaam NA kar sake, chhed na
+// sake — jab tak laal Stop button dabakar agent band (Pause) na kar de.
+// Malik ke click/type/wheel us khidki me roke jaate hain (Stop button aur
+// HarkDesktop ki apni khidkiyaan chhodkar); cursor par floating sandesh
+// dikhta hai ki control lena hai to Stop dabao. Ctrl+Alt+P (sab Pause)
+// hamesha khula raasta hai. Agent Pause ho jaaye to khidki malik ki.
+public static class AgentGuard
+{
+    // Is khidki par kaam kar raha (na ruka) agent ka naam, warna null.
+    public static string? BlockedAgent(IntPtr root)
+    {
+        if (root == IntPtr.Zero) return null;
+        var holder = WindowLeases.Holder((long)root) ?? WindowLocks.Holder((long)root);
+        if (holder != null && !Agents.IsPaused(holder)) return holder;
+        foreach (var a in Agents.Active(2))
+            if (!a.Paused && a.TargetHandle == (long)root) return a.Name;
+        return null;
+    }
+}
+
+// Ye hook malik ke asli input ka samay bhi likhta hai (foreground guard).
 // Agent ke apne click (SendInput
 // = injected, PostMessage = hook tak aata hi nahi) ko nahi ginta.
 // Saath me malik ke asli input (mouse dabana/ghumaana-chhod, keyboard) ka
@@ -226,6 +246,7 @@ public sealed class TakeoverHook : IDisposable
     [DllImport("kernel32.dll")] private static extern IntPtr GetModuleHandle(string? name);
     [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(Point p);
     [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr h, uint flags);
+    [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int vk);
     [StructLayout(LayoutKind.Sequential)] private struct MsLl { public Point Pt; public int Data, Flags, Time; public IntPtr Extra; }
     [StructLayout(LayoutKind.Sequential)] private struct KbLl { public int Vk, Scan, Flags, Time; public IntPtr Extra; }
 
@@ -249,17 +270,19 @@ public sealed class TakeoverHook : IDisposable
         try
         {
             var msg = (int)w;
-            // L/R/M button down + wheel: malik ka haath. Mouse ghumaana nahi
-            // ginte (sirf dekh raha ho sakta hai, aur kataar bharti hai).
-            if (code >= 0 && msg is 0x0201 or 0x0204 or 0x0207 or 0x020A)
+            // Button dabana/chhodna, double-click, wheel — sab malik ka haath.
+            if (code >= 0 && msg is 0x0201 or 0x0202 or 0x0203 or 0x0204 or 0x0205
+                    or 0x0207 or 0x0208 or 0x0209 or 0x020A or 0x020E)
             {
                 var info = Marshal.PtrToStructure<MsLl>(l);
                 var injected = (info.Flags & 0x1) != 0;
                 var top = GetAncestor(WindowFromPoint(info.Pt), 2); // GA_ROOT
                 if (!injected && !CommandHandler.IsOwnWindow(top))
                 {
-                    OwnerActivity.Note();
-                    // Click/tab hilane se agent nahi rukta, kinara nahi hatta.
+                    // Agent wali khidki: malik ka click roko (Stop button
+                    // apni khidki hai, wahan click hamesha chalega).
+                    if (AgentGuard.BlockedAgent(top) != null) return (IntPtr)1;
+                    if (msg is 0x0201 or 0x0204 or 0x0207 or 0x020A) OwnerActivity.Note();
                 }
             }
         }
@@ -272,12 +295,22 @@ public sealed class TakeoverHook : IDisposable
         try
         {
             var msg = (int)w;
-            if (code >= 0 && msg is 0x0100 or 0x0104) // WM_KEYDOWN / WM_SYSKEYDOWN
+            if (code >= 0 && msg is 0x0100 or 0x0101 or 0x0104 or 0x0105)
             {
                 var info = Marshal.PtrToStructure<KbLl>(l);
                 var injected = (info.Flags & 0x10) != 0; // LLKHF_INJECTED
-                if (!injected && !CommandHandler.IsOwnWindow(Native.GetForegroundWindow()))
-                    OwnerActivity.Note();
+                var fg = Native.GetForegroundWindow();
+                if (!injected && !CommandHandler.IsOwnWindow(fg))
+                {
+                    var root = GetAncestor(fg, 2);
+                    // Ctrl+Alt+P = sab Pause, hamesha khula raasta.
+                    var hotkey = info.Vk == 0x50
+                        && (GetAsyncKeyState(0x11) & 0x8000) != 0
+                        && (GetAsyncKeyState(0x12) & 0x8000) != 0;
+                    if (!hotkey && AgentGuard.BlockedAgent(root) != null)
+                        return (IntPtr)1; // agent wali khidki me type roko
+                    if (msg is 0x0100 or 0x0104) OwnerActivity.Note();
+                }
             }
         }
         catch { }
