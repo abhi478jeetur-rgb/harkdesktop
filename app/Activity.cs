@@ -347,8 +347,38 @@ public sealed class ActivityPanel : Form
     protected override void OnPaint(PaintEventArgs e)
     {
         e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-        e.Graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
-        Measure(e.Graphics, draw: true);
+        if (_contentH <= 0) { using var mg = CreateGraphics(); _contentH = Measure(mg, draw: false); }
+        var totalH = Math.Clamp(HeaderH + _contentH, Height, 6000);
+        using var bmp = new Bitmap(Math.Max(1, Width), totalH);
+        using (var g = Graphics.FromImage(bmp))
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+            Measure(g, draw: true);
+        }
+        // Sir sthir, body scroll ke hisaab se kata hua tukda — poora content
+        // ek saath khiskta hai, koi text chipka/ghost nahi rehta.
+        e.Graphics.DrawImage(bmp, new Rectangle(0, 0, Width, HeaderH),
+            new Rectangle(0, 0, Width, HeaderH), GraphicsUnit.Pixel);
+        var viewH = Height - HeaderH;
+        if (viewH > 0)
+            e.Graphics.DrawImage(bmp, new Rectangle(0, HeaderH, Width, viewH),
+                new Rectangle(0, HeaderH + _scrollY, Width, viewH), GraphicsUnit.Pixel);
+        // Scrollbar + grip asal khidki par (bitmap me nahi).
+        if (_contentH > viewH && viewH > 40)
+        {
+            var track = new Rectangle(Width - 8, HeaderH + 6, 4, viewH - 30);
+            using (var tp = Theme.Rounded(track, 2))
+            using (var tb = new SolidBrush(Color.FromArgb(60, Theme.PanelHi))) e.Graphics.FillPath(tb, tp);
+            var thumbH = Math.Max(28, track.Height * viewH / _contentH);
+            var thumbY = track.Top + (track.Height - thumbH) * _scrollY / Math.Max(1, _contentH - viewH);
+            using var hp = Theme.Rounded(new Rectangle(track.X, thumbY, 4, thumbH), 2);
+            using var hb = new SolidBrush(Theme.PanelAccent);
+            e.Graphics.FillPath(hb, hp);
+        }
+        using (var bp = Theme.Rounded(new Rectangle(0, 0, Width - 1, Height - 1), 18))
+        using (var pen = new Pen(Theme.PanelBorder, 1.2f)) e.Graphics.DrawPath(pen, bp);
+        DrawGrip(e.Graphics, Height - 30);
     }
 
     private int Measure(Graphics g, bool draw)
@@ -363,7 +393,7 @@ public sealed class ActivityPanel : Form
         {
             // Gehra sheesha: upar halki roshni se neeche gehra, gol kinare.
             g.Clear(Theme.PanelBgBottom);
-            var full = new Rectangle(0, 0, Width, Height);
+            var full = new Rectangle(0, 0, Width, Math.Max(Height, HeaderH + _contentH));
             using (var path = Theme.Rounded(full, 18))
             {
                 using var grad = new LinearGradientBrush(full, Theme.PanelBgTop, Theme.PanelBgBottom, 90f);
@@ -426,13 +456,7 @@ public sealed class ActivityPanel : Form
             g.DrawLine(x, _closeRect.Right - 6, _closeRect.Top + 6, _closeRect.Left + 6, _closeRect.Bottom - 6);
         }
         y = HeaderH;
-        // Body scroll: sir (header) sthir, neeche ki saamagri khiskegi.
-        var gState = draw ? g.Save() : null;
-        if (draw)
-        {
-            g.SetClip(new Rectangle(1, HeaderH - 2, Width - 2, Height - HeaderH - 1));
-            g.TranslateTransform(0, -_scrollY);
-        }
+        GraphicsState? gState = null; // scroll bitmap tukde se hota hai
 
         // --- Ijazat ka sawaal: sabse upar, peela kinara, teen button.
         if (Permission.Pending is { } ask)
@@ -691,7 +715,7 @@ public sealed class ActivityPanel : Form
     // hisse screen ke naap par (scroll ghata kar), scrollbar + sthir grip.
     private int FinishMeasure(Graphics g, bool draw, GraphicsState? state, int contentBottom)
     {
-        if (draw && state != null) g.Restore(state);
+        _ = state;
         var contentH = Math.Max(0, contentBottom - HeaderH);
         if (_scrollY != 0)
         {
@@ -703,23 +727,6 @@ public sealed class ActivityPanel : Form
             _jumpRect = Shift(_jumpRect); _toolsRect = Shift(_toolsRect);
             for (var i = 0; i < _agentRects.Count; i++) _agentRects[i] = (Shift(_agentRects[i].Rect), _agentRects[i].Agent);
             for (var i = 0; i < _taskRects.Count; i++) _taskRects[i] = (Shift(_taskRects[i].Rect), _taskRects[i].Agent);
-        }
-        if (draw)
-        {
-            var viewH = Height - HeaderH;
-            if (contentH > viewH && viewH > 40)
-            {
-                var track = new Rectangle(Width - 8, HeaderH + 6, 4, viewH - 30);
-                using (var tp = Theme.Rounded(track, 2))
-                using (var tb = new SolidBrush(Color.FromArgb(60, Theme.PanelHi))) g.FillPath(tb, tp);
-                var thumbH = Math.Max(28, track.Height * viewH / contentH);
-                var thumbY = track.Top + (track.Height - thumbH) * _scrollY / Math.Max(1, contentH - viewH);
-                var thumb = new Rectangle(track.X, thumbY, 4, thumbH);
-                using var hp = Theme.Rounded(thumb, 2);
-                using var hb = new SolidBrush(Theme.PanelAccent);
-                g.FillPath(hb, hp);
-            }
-            DrawGrip(g, Height - 30);
         }
         return contentH;
     }
