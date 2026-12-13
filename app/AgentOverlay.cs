@@ -140,8 +140,12 @@ public sealed class FullscreenPill : PillForm
 }
 
 // Malik ka asli click (inject nahi kiya) us khidki par jahan kisi agent ki
-// lease hai = us agent ki turant Pause. Agent ke apne click (SendInput =
-// injected, PostMessage = hook tak aata hi nahi) ko nahi ginta.
+// lease/lock hai = us agent ki turant Pause. Agent ke apne click (SendInput
+// = injected, PostMessage = hook tak aata hi nahi) ko nahi ginta.
+// Saath me malik ke asli input (mouse dabana/ghumaana-chhod, keyboard) ka
+// samay OwnerActivity me likhta hai — foreground guard isi se jaanta hai ki
+// malik abhi kaam kar raha hai. HarkDesktop ki apni khidki (panel/Pause/
+// ijazat) par click malik ki ijazat hai, "vyast" nahi ginta.
 public sealed class TakeoverHook : IDisposable
 {
     private delegate IntPtr HookProc(int code, IntPtr w, IntPtr l);
@@ -152,37 +156,47 @@ public sealed class TakeoverHook : IDisposable
     [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(Point p);
     [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr h, uint flags);
     [StructLayout(LayoutKind.Sequential)] private struct MsLl { public Point Pt; public int Data, Flags, Time; public IntPtr Extra; }
+    [StructLayout(LayoutKind.Sequential)] private struct KbLl { public int Vk, Scan, Flags, Time; public IntPtr Extra; }
 
-    private readonly HookProc _proc;
-    private IntPtr _hook;
+    private readonly HookProc _mouseProc, _keyProc;
+    private IntPtr _hook, _keyHook;
     private readonly Action<string> _paused;
 
     public TakeoverHook(Action<string> onPaused)
     {
         _paused = onPaused;
-        _proc = Callback;
-        try { _hook = SetWindowsHookEx(14, _proc, GetModuleHandle(null), 0); } catch { _hook = IntPtr.Zero; }
+        _mouseProc = MouseCallback;
+        _keyProc = KeyCallback;
+        try { _hook = SetWindowsHookEx(14, _mouseProc, GetModuleHandle(null), 0); } catch { _hook = IntPtr.Zero; }
+        try { _keyHook = SetWindowsHookEx(13, _keyProc, GetModuleHandle(null), 0); } catch { _keyHook = IntPtr.Zero; }
     }
 
     public bool Active => _hook != IntPtr.Zero;
 
-    private IntPtr Callback(int code, IntPtr w, IntPtr l)
+    private IntPtr MouseCallback(int code, IntPtr w, IntPtr l)
     {
         try
         {
             var msg = (int)w;
-            if (code >= 0 && (msg == 0x0201 || msg == 0x0204)) // L/R button down
+            // L/R/M button down + wheel: malik ka haath. Mouse ghumaana nahi
+            // ginte (sirf dekh raha ho sakta hai, aur kataar bharti hai).
+            if (code >= 0 && msg is 0x0201 or 0x0204 or 0x0207 or 0x020A)
             {
                 var info = Marshal.PtrToStructure<MsLl>(l);
                 var injected = (info.Flags & 0x1) != 0;
                 var top = GetAncestor(WindowFromPoint(info.Pt), 2); // GA_ROOT
-                if (!CommandHandler.IsOwnWindow(top))
+                if (!injected && !CommandHandler.IsOwnWindow(top))
                 {
-                    var agent = Takeover.AgentToPause(injected, (long)top, WindowLeases.Holder);
-                    if (agent != null && !Agents.IsPaused(agent))
+                    OwnerActivity.Note();
+                    if (msg is 0x0201 or 0x0204)
                     {
-                        Agents.SetPaused(agent, true);
-                        _paused(agent);
+                        var agent = Takeover.AgentToPause(false, (long)top,
+                            h => WindowLeases.Holder(h) ?? WindowLocks.Holder(h));
+                        if (agent != null && !Agents.IsPaused(agent))
+                        {
+                            Agents.SetPaused(agent, true);
+                            _paused(agent);
+                        }
                     }
                 }
             }
@@ -191,9 +205,27 @@ public sealed class TakeoverHook : IDisposable
         return CallNextHookEx(_hook, code, w, l);
     }
 
+    private IntPtr KeyCallback(int code, IntPtr w, IntPtr l)
+    {
+        try
+        {
+            var msg = (int)w;
+            if (code >= 0 && msg is 0x0100 or 0x0104) // WM_KEYDOWN / WM_SYSKEYDOWN
+            {
+                var info = Marshal.PtrToStructure<KbLl>(l);
+                var injected = (info.Flags & 0x10) != 0; // LLKHF_INJECTED
+                if (!injected && !CommandHandler.IsOwnWindow(Native.GetForegroundWindow()))
+                    OwnerActivity.Note();
+            }
+        }
+        catch { }
+        return CallNextHookEx(_keyHook, code, w, l);
+    }
+
     public void Dispose()
     {
         if (_hook != IntPtr.Zero) UnhookWindowsHookEx(_hook);
-        _hook = IntPtr.Zero;
+        if (_keyHook != IntPtr.Zero) UnhookWindowsHookEx(_keyHook);
+        _hook = _keyHook = IntPtr.Zero;
     }
 }
