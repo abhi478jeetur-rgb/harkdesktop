@@ -31,6 +31,7 @@ public sealed class TrayApp : ApplicationContext
     private string _state = "offline";
     private readonly SynchronizationContext _ui;
     private int _activeCount;                 // chal rahe command (batch samet)
+    private bool _panelUserClosed;            // malik ne H/× se band kiya: khud wapas NA khule
     private System.Windows.Forms.Timer? _tailTimer; // kaam khatm ke 1.5s baad glow band
 
     public TrayApp(Config cfg)
@@ -48,9 +49,10 @@ public sealed class TrayApp : ApplicationContext
             Log.Write($"sirf-dekhna: {(_cfg.ReadOnly ? "CHALU" : "BAND")}");
         };
         _panel.UpdateClicked = () => _ = UpdateFromPanel();
-        _panel.Minimized = () => { if (!_floating.Visible) SetFloatingVisible(true); };
+        _panel.Minimized = () => { _panelUserClosed = true; if (!_floating.Visible) SetFloatingVisible(true); };
         _panel.Closed = () =>
         {
+            _panelUserClosed = true;
             if (!_floating.Visible) SetFloatingVisible(true);
             _icon?.ShowBalloonTip(3500, "HarkDesktop", "Panel band hua, kaam background me chal raha hai. H button par click = panel wapas.", ToolTipIcon.Info);
         };
@@ -67,7 +69,7 @@ public sealed class TrayApp : ApplicationContext
         {
             if (Permission.Pending != null)
             {
-                ShowPanel();
+                ShowPanel(auto: true);
                 var q = Permission.Pending?.Question; if (q != null) _icon?.ShowBalloonTip(4000, "HarkDesktop — ijazat chahiye", q, ToolTipIcon.Warning);
             }
             RefreshVisuals();
@@ -84,7 +86,13 @@ public sealed class TrayApp : ApplicationContext
         _icon.DoubleClick += (_, _) => ShowForm();
 
         _floating = new FloatingButton(
-            onClick: () => { if (_panel.Visible) _panel.Hide(); else ShowPanel(); }, // H = panel aage/peeche; Pause panel/menu/Ctrl+Alt+P se
+            onClick: () =>
+            {
+                // H dabakar band kiya to band hi rahe — agent kaam shuru
+                // kare tab bhi khud na khule. Dobara H click = wapas.
+                if (_panel.Visible) { _panelUserClosed = true; _panel.Hide(); }
+                else ShowPanel();
+            },
             onMoved: pos => { _cfg.FloatX = pos.X; _cfg.FloatY = pos.Y; _cfg.Save(); },
             menu: BuildFloatingMenu());
 
@@ -184,7 +192,9 @@ public sealed class TrayApp : ApplicationContext
                     _stops[a.Name] = stop = new StopButton(a.Name);
                     Own(stop);
                 }
-                if (a.Paused) glow.Stop();
+                // Kinara sirf saamne/focus wali khidki par: agent background
+                // me kaam kare, khidki saamne na ho to rangin kinara NA dikhe.
+                if (a.Paused || !IsFront(h)) glow.Stop();
                 else glow.Track(h, $"{a.Name} kaam kar raha hai", Theme.AgentColor(a.Name));
                 stop.Place(r, a.Paused);
                 seen.Add(a.Name);
@@ -366,7 +376,7 @@ public sealed class TrayApp : ApplicationContext
         {
             _tailTimer?.Stop();
             UpdateGlow();
-            if (_cfg.PanelAuto && !_panel.Visible) ShowPanel();
+            if (_cfg.PanelAuto && !_panel.Visible) ShowPanel(auto: true);
             RefreshVisuals();
         }, null);
     }
@@ -398,6 +408,13 @@ public sealed class TrayApp : ApplicationContext
     // Kinara sirf kaam wali khidki par, us agent ke rang me — poori screen
     // par kabhi nahi. Asli jagah UpdateAgentOverlays har agent ke liye
     // pakki karta hai; ye turant wala rasta hai command shuru hote hi.
+    // Khidki saamne hai kya: foreground wahi ho ya usi ke andar ka hissa.
+    private static bool IsFront(IntPtr h)
+    {
+        var fg = Native.GetForegroundWindow();
+        return fg != IntPtr.Zero && (fg == h || GetAncestor(fg, 2) == h);
+    }
+
     private void UpdateGlow()
     {
         var agent = Activity.Agent;
@@ -407,6 +424,8 @@ public sealed class TrayApp : ApplicationContext
             _glows[agent] = glow = new WindowGlow();
             Own(glow);
         }
+        // Background khidki par kinara nahi (malik ka niyam).
+        if (!IsFront(Activity.TargetHandle)) { glow.Stop(); return; }
         glow.Track(Activity.TargetHandle, $"{agent} kaam kar raha hai", Theme.AgentColor(agent));
     }
 
@@ -454,8 +473,12 @@ public sealed class TrayApp : ApplicationContext
         }
     }
 
-    public void ShowPanel()
+    // auto=true: agent/ijazat ki wajah se khulna — malik ne band kiya ho
+    // to bilkul na khule. Malik khud khole (H/menu) to nishan saaf.
+    public void ShowPanel(bool auto = false)
     {
+        if (auto && _panelUserClosed) return;
+        if (!auto) _panelUserClosed = false;
         Point? saved = _cfg.PanelX >= 0 ? new Point(_cfg.PanelX, _cfg.PanelY) : null;
         _panel.ShowAt(saved);
     }
