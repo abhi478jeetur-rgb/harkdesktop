@@ -335,7 +335,32 @@ public static class SelfTest
             var sw = Stopwatch.StartNew();
             while (panel.Snapping && sw.ElapsedMilliseconds < 2000) { Application.DoEvents(); Thread.Sleep(15); }
             var inside = wa.Contains(panel.Bounds) || (panel.Height > wa.Height && panel.Left >= wa.Left && panel.Right <= wa.Right);
-            return (inside && hSet != hLive, $"live h={hLive}, settings h={hSet}, aadha bahar se {sw.ElapsedMilliseconds} ms me andar={inside}");
+            return (inside && hSet == hLive && hLive <= ActivityPanel.DefaultH, $"live h={hLive}, settings h={hSet} (sthir aakaar), aadha bahar se {sw.ElapsedMilliseconds} ms me andar={inside}");
+        });
+
+        Check("v0.6.5 panel sthir aakaar: kai agent par bhi bada nahi, andar scroll", () =>
+        {
+            for (var i = 0; i < 6; i++)
+            {
+                Activity.SetAgent($"ScrollAgent{i}");
+                Activity.SetPlan($"lakshya {i}", $"kaam {i} chal raha hai thoda lamba varnan taaki card bade", null, "aage ka kadam", null);
+            }
+            using var panel = new ActivityPanel(() => true, () => false, () => { });
+            panel.ShowAt(null);
+            for (var i = 0; i < 6; i++) { Application.DoEvents(); Thread.Sleep(50); }
+            var h = panel.Height;
+            var content = panel.ContentHeight;
+            panel.ScrollY = 300;
+            for (var i = 0; i < 4; i++) { Application.DoEvents(); Thread.Sleep(40); }
+            var outDir = Path.GetDirectoryName(Path.GetFullPath(
+                Environment.GetEnvironmentVariable("HARK_SELFTEST_OUT") ?? "selftest.json"))!;
+            using (var b = new Bitmap(panel.Width, panel.Height))
+            {
+                panel.DrawToBitmap(b, new Rectangle(0, 0, b.Width, b.Height));
+                b.Save(Path.Combine(outDir, "panel-glass.png"), System.Drawing.Imaging.ImageFormat.Png);
+            }
+            return (h <= ActivityPanel.DefaultH && content > h && panel.ScrollY > 0,
+                $"panel h={h} (seema {ActivityPanel.DefaultH}), saamagri={content}, scroll={panel.ScrollY}");
         });
 
         Check("floating Pause button dikhta hai", () =>
