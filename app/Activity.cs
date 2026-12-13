@@ -356,7 +356,7 @@ public sealed class ActivityPanel : Form
             }
             using var title = new Font("Segoe UI Semibold", 11.5f);
             TextRenderer.DrawText(g, "Hark Live", title, new Point(Pad + 26, y - 1), Theme.PanelText);
-            var sub = paused ? "Pause chalu" : working ? "kaam chal raha hai" : "taiyaar";
+            var sub = paused ? "Pause" : working ? "kaam par" : "taiyaar";
             using var small = new Font("Segoe UI", 8.5f);
             var titleW = TextRenderer.MeasureText("Hark Live", title).Width;
             var subLeft = Pad + 26 + titleW;
