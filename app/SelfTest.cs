@@ -1,0 +1,271 @@
+using System.Diagnostics;
+using System.Drawing;
+using System.Text.Json.Nodes;
+
+namespace HarkDesktop;
+
+// HarkDesktop.exe --selftest : asli Windows par asli vyavhaar ki jaanch.
+// GitHub Actions (windows-latest) har build par chalata hai; nateeja
+// selftest.json me (naap ke saath). Exit code = fail ginati.
+// Jo is mahaul me parkha hi nahi ja sakta wo "skip" — jhootha "pass" nahi.
+public static class SelfTest
+{
+    private sealed class TestForm : Form
+    {
+        public readonly Button Btn = new() { Text = "Dabao", Left = 20, Top = 20, Width = 120, Height = 32 };
+        public readonly TextBox Box = new() { Left = 20, Top = 70, Width = 240, Name = "naam", AccessibleName = "Naam" };
+        public readonly Label Count = new() { Left = 160, Top = 26, Width = 120, Text = "0" };
+        public int Clicks;
+
+        public TestForm()
+        {
+            Text = "HarkSelfTest";
+            Width = 420; Height = 220;
+            StartPosition = FormStartPosition.Manual;
+            Location = new Point(120, 120);
+            Btn.Click += (_, _) => { Clicks++; Count.Text = Clicks.ToString(); };
+            Controls.AddRange(new Control[] { Btn, Box, Count });
+        }
+    }
+
+    private static readonly JsonArray Results = new();
+    private static int _fail;
+
+    private static void Check(string name, Func<(bool Ok, string Detail)> test)
+    {
+        var sw = Stopwatch.StartNew();
+        string status, detail;
+        try
+        {
+            var (ok, d) = test();
+            status = ok ? "pass" : "fail";
+            detail = d;
+        }
+        catch (SkipException s) { status = "skip"; detail = s.Message; }
+        catch (Exception e) { status = "fail"; detail = e.GetType().Name + ": " + e.Message; }
+        if (status == "fail") _fail++;
+        Results.Add(new JsonObject
+        {
+            ["test"] = name, ["status"] = status, ["detail"] = detail, ["ms"] = sw.ElapsedMilliseconds,
+        });
+        Application.DoEvents();
+    }
+
+    private sealed class SkipException : Exception { public SkipException(string m) : base(m) { } }
+
+    public static int Run()
+    {
+        var total = Stopwatch.StartNew();
+        var proc = Process.GetCurrentProcess();
+        TestForm? form = null;
+        var ready = new ManualResetEventSlim();
+        var t = new Thread(() =>
+        {
+            form = new TestForm();
+            form.Shown += (_, _) => ready.Set();
+            Application.Run(form);
+        });
+        t.SetApartmentState(ApartmentState.STA);
+        t.IsBackground = true;
+        t.Start();
+        ready.Wait(10000);
+        Thread.Sleep(500);
+
+        // Ek dusri window saamne, taaki test window "background" ho.
+        using var front = new Form { Text = "HarkFront", Width = 300, Height = 150, StartPosition = FormStartPosition.Manual, Location = new Point(700, 120) };
+        front.Show();
+        front.Activate();
+        Native.SetForegroundWindow(front.Handle);
+        for (var i = 0; i < 10; i++) { Application.DoEvents(); Thread.Sleep(50); }
+
+        var cfg = new Config { Name = "selftest", AllowShell = false };
+        var markers = 0;
+        var handler = new CommandHandler(cfg, () => false, _ => { }, _ => { }, _ => { },
+            (_, _, _) => Interlocked.Increment(ref markers));
+        var formHandle = IntPtr.Zero;
+        form!.Invoke(() => formHandle = form.Handle);
+        JsonObject Cmd(string c, JsonObject a) => (JsonObject)handler.Execute(c, a);
+        JsonObject W(JsonObject a) { a["window"] = "HarkSelfTest"; return a; }
+
+        long screenMs = 0;
+        Check("background screen: dhacha aata hai, khaali nahi", () =>
+        {
+            var sw = Stopwatch.StartNew();
+            var r = Cmd("screen", W(new JsonObject()));
+            screenMs = sw.ElapsedMilliseconds;
+            var lines = (r["lines"] as JsonArray)!.Select(n => n!.GetValue<string>()).ToList();
+            return (lines.Any(l => l.Contains("Dabao")), $"{lines.Count} lines, {screenMs}ms, background={r["background"]}");
+        });
+
+        Check("tap pattern se, bina focus chhine", () =>
+        {
+            var fgBefore = Native.GetForegroundWindow();
+            Cmd("tap", W(new JsonObject { ["text"] = "Dabao" }));
+            Thread.Sleep(300);
+            var clicks = 0; form.Invoke(() => clicks = form.Clicks);
+            var fgSame = Native.GetForegroundWindow() == fgBefore;
+            return (clicks == 1 && fgSame, $"clicks={clicks}, focus same={fgSame}");
+        });
+
+        Check("duplicate-rok: wahi _rid dobara = dobara click nahi", () =>
+        {
+            var rid = "selftest-" + Guid.NewGuid().ToString("N")[..10];
+            var a = Cmd("tap", W(new JsonObject { ["text"] = "Dabao", ["_rid"] = rid }));
+            var b = Cmd("tap", W(new JsonObject { ["text"] = "Dabao", ["_rid"] = rid }));
+            Thread.Sleep(300);
+            var clicks = 0; form.Invoke(() => clicks = form.Clicks);
+            var q = Outcomes.Query(rid);
+            var unknown = Outcomes.Query("selftest-nahi-bheja");
+            return (clicks == 2 && b["duplicate"]?.GetValue<bool>() == true
+                    && q["outcome"]!.GetValue<string>() == "sent"
+                    && unknown["outcome"]!.GetValue<string>() == "not_sent",
+                $"clicks={clicks}, a.outcome={a["outcome"]}, dup={b["duplicate"]}, query={q["outcome"]}, anjaan={unknown["outcome"]}");
+        });
+
+        Check("type: value pattern, bina focus chhine", () =>
+        {
+            var s = Cmd("screen", W(new JsonObject()));
+            var line = (s["lines"] as JsonArray)!.Select(n => n!.GetValue<string>())
+                .FirstOrDefault(l => l.Contains("[edit]")) ?? throw new Exception("edit nahi mila");
+            var r = line.Split(' ')[0];
+            Cmd("type", W(new JsonObject { ["ref"] = r, ["text"] = "namaste" }));
+            var text = ""; form.Invoke(() => text = form.Box.Text);
+            return (text == "namaste", $"box=\"{text}\"");
+        });
+
+        Check("type bina ref background me: ijazat ke bina mana", () =>
+        {
+            try
+            {
+                Cmd("type", W(new JsonObject { ["text"] = "galat" }));
+                return (false, "type ho gaya — galat!");
+            }
+            catch (CommandError e) { return (e.Code == "BACKGROUND_NEEDS_FOREGROUND", e.Code); }
+        });
+
+        Check("ijazat: malik ne Na kaha to kuch nahi", () =>
+        {
+            var answerer = Task.Run(async () =>
+            {
+                for (var i = 0; i < 50 && Permission.Pending == null; i++) await Task.Delay(50);
+                Permission.Answer(0);
+            });
+            var yes = Permission.Request("selftest sawaal", "selftest", 5000);
+            answerer.Wait();
+            return (!yes && !Permission.LeaseActive, $"jawab={yes}");
+        });
+
+        long shotBytes = 0; int shotChunks = 0;
+        Check("screenshot tukdon me + sha256 milta hai", () =>
+        {
+            var r = Cmd("screenshot", W(new JsonObject()));
+            var id = r["shot_id"]!.GetValue<string>();
+            shotChunks = r["chunks"]!.GetValue<int>();
+            var all = new List<byte>(Convert.FromBase64String(r["base64"]!.GetValue<string>()));
+            for (var i = 1; i < shotChunks; i++)
+                all.AddRange(Convert.FromBase64String(ShotStore.Chunk(id, i)["base64"]!.GetValue<string>()));
+            shotBytes = all.Count;
+            var sha = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(all.ToArray())).ToLowerInvariant();
+            var firstLen = r["base64"]!.GetValue<string>().Length;
+            return (sha == r["sha256"]!.GetValue<string>() && firstLen <= 33000,
+                $"{shotBytes} bytes, {shotChunks} tukde, pehla tukda {firstLen} base64 akshar");
+        });
+
+        Check("raasta-jaanch: bahar ke folder band", () =>
+        {
+            var bad = new[] { @"C:\Windows\System32\x.dll", PathGuard.DefaultInbox + @"\..\..\evil.txt" };
+            var blocked = bad.Count(p => { try { PathGuard.Resolve(cfg, p, true); return false; } catch (CommandError) { return true; } });
+            var good = PathGuard.Resolve(cfg, "report.txt", true);
+            return (blocked == bad.Length && PathGuard.IsUnder(good, PathGuard.DefaultInbox), $"band={blocked}/{bad.Length}, theek={good}");
+        });
+
+        Check("insaan jaisa cursor raasta", () =>
+        {
+            var path = HumanPath.Build(new Point(100, 100), new Point(900, 500), 24, new Random(7));
+            var ms = path.Sum(p => p.DelayMs);
+            var end = path[^1].P;
+            var straight = path.All(p => Math.Abs((p.P.Y - 100) * 800 - (p.P.X - 100) * 400) < 2000);
+            return (end == new Point(900, 500) && ms is > 150 and < 1300 && !straight && path.Count > 10,
+                $"{path.Count} kadam, {ms}ms, seedhi rekha nahi={!straight}");
+        });
+
+        Check("agent cursor dikhta aur pahunchta hai", () =>
+        {
+            using var ghost = new GhostCursor();
+            ghost.GlideTo(new Point(400, 300));
+            return (ghost.Visible && Math.Abs(ghost.Position.X - 400) <= 1, $"pos={ghost.Position}, visible={ghost.Visible}");
+        });
+
+        Check("window ke chaaron taraf neeli roshni", () =>
+        {
+            using var glow = new WindowGlow();
+            var ok = glow.Track(formHandle, "Hark kaam kar raha hai");
+            for (var i = 0; i < 6; i++) { Application.DoEvents(); Thread.Sleep(70); }
+            var fr = Rectangle.Empty; form.Invoke(() => fr = form.Bounds);
+            var encloses = glow.Bounds.Left <= fr.Left && glow.Bounds.Right >= fr.Right - 2;
+            var r = (ok && glow.Visible && encloses, $"track={ok}, visible={glow.Visible}, glow={glow.Bounds}, window={fr}");
+            glow.Stop();
+            return r;
+        });
+
+        Check("Live panel khulta, focus nahi chheenta, sab hisse", () =>
+        {
+            var fgBefore = Native.GetForegroundWindow();
+            Activity.SetPlan("selftest lakshya", "button dabana", "browser nahi chhoo raha", "phir type", "UIA pattern");
+            using var panel = new ActivityPanel(() => true, () => false, () => { });
+            panel.ShowAt(null);
+            for (var i = 0; i < 8; i++) { Application.DoEvents(); Thread.Sleep(60); }
+            using var bmp = new Bitmap(panel.Width, panel.Height);
+            panel.DrawToBitmap(bmp, new Rectangle(0, 0, bmp.Width, bmp.Height));
+            var colors = new HashSet<int>();
+            for (var x = 0; x < bmp.Width; x += 7) for (var y = 0; y < bmp.Height; y += 7) colors.Add(bmp.GetPixel(x, y).ToArgb());
+            var fgSame = Native.GetForegroundWindow() == fgBefore;
+            return (panel.Visible && panel.Height > 200 && colors.Count > 20 && fgSame,
+                $"h={panel.Height}, rang={colors.Count}, focus same={fgSame}");
+        });
+
+        Check("floating Pause button dikhta hai", () =>
+        {
+            using var fb = new FloatingButton(() => { }, _ => { }, new ContextMenuStrip());
+            fb.ShowAt(new Point(50, 50));
+            Application.DoEvents();
+            return (fb.Visible && fb.Width == 64, $"visible={fb.Visible}");
+        });
+
+        Check("background app kholna: focus na chhine", () =>
+        {
+            var before = Native.GetForegroundWindow();
+            if (before == IntPtr.Zero) throw new SkipException("is mahaul me koi foreground window hi nahi");
+            var (stayed, restored, win) = QuietLaunch.Launch("notepad.exe");
+            try
+            {
+                foreach (var p in Process.GetProcessesByName("notepad")) { try { p.Kill(); } catch { } }
+            }
+            catch { }
+            return (stayed, $"focus bacha={stayed}, wapas laya={restored}, nayi window={(win != IntPtr.Zero)}");
+        });
+
+        Check("update: version tulna", () =>
+            (SelfUpdater.IsNewer(new Version(9, 0, 0), Program.Version) && !SelfUpdater.IsNewer(new Version(0, 0, 1), Program.Version), "ok"));
+
+        // Naap
+        proc.Refresh();
+        var exe = Environment.ProcessPath ?? "";
+        var metrics = new JsonObject
+        {
+            ["version"] = Program.Version,
+            ["exe_bytes"] = File.Exists(exe) ? new FileInfo(exe).Length : 0,
+            ["working_set_mb"] = Math.Round(proc.WorkingSet64 / 1048576.0, 1),
+            ["private_mb"] = Math.Round(proc.PrivateMemorySize64 / 1048576.0, 1),
+            ["screen_ms"] = screenMs,
+            ["screenshot_bytes"] = shotBytes,
+            ["screenshot_chunks"] = shotChunks,
+            ["total_ms"] = total.ElapsedMilliseconds,
+        };
+        var outPath = Environment.GetEnvironmentVariable("HARK_SELFTEST_OUT") ?? "selftest.json";
+        var report = new JsonObject { ["failures"] = _fail, ["metrics"] = metrics, ["results"] = Results };
+        File.WriteAllText(outPath, report.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
+        try { form.Invoke(() => form.Close()); } catch { }
+        return _fail;
+    }
+}

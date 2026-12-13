@@ -15,6 +15,8 @@ public sealed class TrayApp : ApplicationContext
     private readonly MainForm _form;
     private readonly GlowForm _glow = new();
     private readonly WindowGlow _winGlow = new();
+    private readonly GhostCursor _ghost = new();
+    private SelfUpdater.Release? _pendingRelease;
     private readonly ActivityPanel _panel;
     private readonly MarkerPool _markers = new();
     private readonly FloatingButton _floating;
@@ -32,6 +34,24 @@ public sealed class TrayApp : ApplicationContext
         _form = new MainForm(cfg, this);
         _panel = new ActivityPanel(() => Working, () => _paused, TogglePause);
         _panel.Moved = pos => { _cfg.PanelX = pos.X; _cfg.PanelY = pos.Y; _cfg.Save(); };
+        _panel.ReadOnlyState = () => _cfg.ReadOnly;
+        _panel.ToggleReadOnly = () =>
+        {
+            _cfg.ReadOnly = !_cfg.ReadOnly;
+            _cfg.Save();
+            Log.Write($"sirf-dekhna: {(_cfg.ReadOnly ? "CHALU" : "BAND")}");
+        };
+        _panel.UpdateClicked = () => _ = UpdateFromPanel();
+        // Ijazat ka sawaal aaye to panel saamne (bina focus chhine) + awaaz-rahit khabar.
+        Permission.Changed += () => _ui.Post(_ =>
+        {
+            if (Permission.Pending != null)
+            {
+                ShowPanel();
+                var q = Permission.Pending?.Question; if (q != null) _icon?.ShowBalloonTip(4000, "HarkDesktop — ijazat chahiye", q, ToolTipIcon.Warning);
+            }
+            RefreshVisuals();
+        }, null);
         // Target window badle to roshni wahin chali jaye.
         Activity.Changed += () => _ui.Post(_ => { if (Working) UpdateGlow(); }, null);
         _icon = new NotifyIcon
@@ -52,6 +72,12 @@ public sealed class TrayApp : ApplicationContext
             onCommandStart: OnCommandStart,
             onCommandEnd: OnCommandEnd,
             onMarker: (x, y, typing) => _ui.Post(_ => _markers.Show(x, y, typing), null));
+        // Agent cursor: UI thread par chalta hai, command tab tak rukta hai.
+        handler.OnGlide = (p, w) => _ui.Send(_ => { _ghost.GlideTo(p, w); _ghost.Press(); }, null);
+        handler.OnNotify = (text, bad) => _ui.Post(_ =>
+            _icon.ShowBalloonTip(5000, bad ? "HarkDesktop — agent atka" : "HarkDesktop", text,
+                bad ? ToolTipIcon.Warning : ToolTipIcon.Info), null);
+        _ = CheckUpdateQuiet();
         _relay = new RelayClient(cfg, handler, OnState);
         _relay.Start();
         ApplyAutoStart();
@@ -254,6 +280,50 @@ public sealed class TrayApp : ApplicationContext
         {
             _winGlow.Stop();
             _glow.ShowGlow();
+        }
+    }
+
+    private async Task CheckUpdateQuiet()
+    {
+        try
+        {
+            await Task.Delay(8000);
+            var rel = await SelfUpdater.LatestAsync();
+            if (rel != null && SelfUpdater.IsNewer(rel.Version, Program.Version))
+            {
+                _pendingRelease = rel;
+                _ui.Post(_ => { _panel.UpdateText = $"Naya {rel.Tag} — Update karo"; _panel.Invalidate(); }, null);
+            }
+        }
+        catch (Exception e) { Log.Write($"update check (chup): {e.Message}"); }
+    }
+
+    // Panel ka Update button: pehle check, naya ho to ek click me install.
+    private async Task UpdateFromPanel()
+    {
+        void Say(string t) => _ui.Post(_ => { _panel.UpdateText = t; _panel.Invalidate(); }, null);
+        try
+        {
+            if (_pendingRelease == null)
+            {
+                Say("Dekh raha hai…");
+                var rel = await SelfUpdater.LatestAsync();
+                if (rel == null || !SelfUpdater.IsNewer(rel.Version, Program.Version))
+                {
+                    Say("Sabse naya hai ✓");
+                    return;
+                }
+                _pendingRelease = rel;
+                Say($"Naya {rel.Tag} — Update karo");
+                return;
+            }
+            if (Working) { Say("Kaam chal raha — baad me"); return; }
+            await SelfUpdater.InstallAsync(_pendingRelease, new Progress<string>(Say));
+        }
+        catch (Exception e)
+        {
+            Log.Write($"update fail: {e.Message}");
+            Say("Update nahi hua — log dekho");
         }
     }
 

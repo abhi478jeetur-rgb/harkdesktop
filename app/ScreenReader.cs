@@ -42,6 +42,30 @@ public sealed class ScreenReader : IDisposable
     // Padhna focus/cursor kabhi nahi chheenta.
     public Snapshot CaptureWindow(IntPtr handle)
     {
+        var snap = CaptureOnce(handle);
+        // Chromium/Electron pehli UIA maang par accessibility jagata hai —
+        // pehli baar khaali aaye to zara ruk kar ek baar aur.
+        if (snap.Lines.Count == 0 && BackgroundInput.IsChromium(handle))
+        {
+            Thread.Sleep(700);
+            snap = CaptureOnce(handle);
+        }
+        return snap;
+    }
+
+    // Khaali dhache ki saaf wajah (jhootha "kuch nahi hai" nahi).
+    public static string EmptyReason(IntPtr handle)
+    {
+        if (Native.IsIconic(handle))
+            return "window minimize hai — Windows minimize window ka dhacha nahi deta; focus_window ya screenshot ke bina restore karo";
+        if (BackgroundInput.IsChromium(handle))
+            return "Chromium/Electron window ka accessibility tree khaali hai (app ne band rakha ya window poori dhaki hai). Hal: window ek baar dikhao, ya app ko --force-renderer-accessibility se kholo; tab tak screenshot se dekho";
+        return "is app ne UIA me kuch nahi diya (custom-drawn/game/canvas) — screenshot se dekho";
+    }
+
+    private Snapshot CaptureOnce(IntPtr handle)
+    {
+        var background = handle != Native.GetForegroundWindow();
         var title = Native.WindowTitle(handle);
         var (pid, process) = Native.WindowProcess(handle);
         if (Guard.IsUac(process))
@@ -69,7 +93,7 @@ public sealed class ScreenReader : IDisposable
             visited++;
             try
             {
-                var line = Describe(el, refs.Count + 1);
+                var line = Describe(el, background);
                 if (line != null)
                 {
                     var refName = "@e" + (refs.Count + 1);
@@ -86,9 +110,11 @@ public sealed class ScreenReader : IDisposable
         return new Snapshot(handle, title, process, pid, lines, refs);
     }
 
-    private static string? Describe(AutomationElement el, int _)
+    private static string? Describe(AutomationElement el, bool background)
     {
-        if (el.IsOffscreen) return null;
+        // Peeche wali window me UIA aksar sab ko "offscreen" bata deta hai
+        // (dhaki hui) — isi se khaali lines aati thi. Background me rect par chalo.
+        if (!background && el.IsOffscreen) return null;
         var rect = el.BoundingRectangle;
         if (rect.Width <= 0 || rect.Height <= 0) return null;
         var type = el.ControlType;
@@ -157,6 +183,7 @@ public sealed class ScreenReader : IDisposable
                 ["removed"] = new JsonArray(removed.Select(l => (JsonNode)l).ToArray()),
             },
             ["settled"] = true,
+            ["empty_reason"] = snap.Lines.Count == 0 ? EmptyReason(snap.Handle) : null,
         };
     }
 

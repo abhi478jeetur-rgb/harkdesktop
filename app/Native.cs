@@ -120,14 +120,14 @@ public static class Native
     [DllImport("shell32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool ShellExecuteEx(ref ShellExecuteInfo info);
 
-    public static bool ShellOpenNoActivate(string target)
+    public static bool ShellOpenNoActivate(string target, int showCmd = 4)
     {
         var info = new ShellExecuteInfo
         {
             CbSize = Marshal.SizeOf<ShellExecuteInfo>(),
             Mask = 0x00000100, // SEE_MASK_NOASYNC
             File = target,
-            Show = 4,          // SW_SHOWNOACTIVATE
+            Show = showCmd,    // 4 SW_SHOWNOACTIVATE, 7 SW_SHOWMINNOACTIVE
         };
         return ShellExecuteEx(ref info);
     }
@@ -208,4 +208,100 @@ public sealed class CommandError : Exception
 {
     public string Code { get; }
     public CommandError(string code, string message) : base(message) => Code = code;
+}
+
+// Background click: asli cursor hilaye bina, window ko seedha sandesh
+// (PostMessage). Saade Win32 app maante hain. Chromium/Electron (Chrome,
+// Edge, VS Code, Discord...) posted mouse ko andekha karte hain — unke
+// liye ye jaan-boojh kar mana karta hai, jhoothi safalta nahi.
+public static class BackgroundInput
+{
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern IntPtr ChildWindowFromPointEx(IntPtr parent, System.Drawing.Point pt, uint flags);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool ScreenToClient(IntPtr hWnd, ref System.Drawing.Point pt);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern int GetClassName(IntPtr hWnd, System.Text.StringBuilder name, int max);
+
+    private const uint WmMouseMove = 0x0200, WmLButtonDown = 0x0201, WmLButtonUp = 0x0202;
+    private const uint WmRButtonDown = 0x0204, WmRButtonUp = 0x0205;
+
+    public static string ClassName(IntPtr hWnd)
+    {
+        var sb = new System.Text.StringBuilder(128);
+        GetClassName(hWnd, sb, sb.Capacity);
+        return sb.ToString();
+    }
+
+    public static bool IsChromium(IntPtr hWnd) =>
+        ClassName(hWnd).StartsWith("Chrome_", StringComparison.Ordinal);
+
+    // Screen coordinate par, sabse gehri child window ko.
+    public static (bool Ok, string Why) Click(IntPtr root, int screenX, int screenY, bool right)
+    {
+        if (IsChromium(root))
+            return (false, "Chromium/Electron window posted click nahi maanti");
+        var target = root;
+        for (var depth = 0; depth < 12; depth++)
+        {
+            var local = new System.Drawing.Point(screenX, screenY);
+            ScreenToClient(target, ref local);
+            var child = ChildWindowFromPointEx(target, local, 0x0001 | 0x0004); // skip invisible+transparent
+            if (child == IntPtr.Zero || child == target) break;
+            target = child;
+        }
+        if (IsChromium(target))
+            return (false, "andar Chromium hissa hai — posted click nahi maanega");
+        var pt = new System.Drawing.Point(screenX, screenY);
+        ScreenToClient(target, ref pt);
+        var lp = (IntPtr)((pt.Y << 16) | (pt.X & 0xFFFF));
+        PostMessage(target, WmMouseMove, IntPtr.Zero, lp);
+        PostMessage(target, right ? WmRButtonDown : WmLButtonDown, (IntPtr)(right ? 2 : 1), lp);
+        Thread.Sleep(Random.Shared.Next(60, 130)); // insaan jitni der dabana
+        PostMessage(target, right ? WmRButtonUp : WmLButtonUp, IntPtr.Zero, lp);
+        return (true, "");
+    }
+}
+
+// Background me app kholna — aur agar app phir bhi saamne aa jaye to use
+// peeche bhej kar malik ki window wapas. Nateeja imaandaar: kya hua wahi.
+public static class QuietLaunch
+{
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr hWnd, int cmd);
+
+    public static (bool StayedBack, bool Restored, IntPtr NewWindow) Launch(string target)
+    {
+        var before = Native.GetForegroundWindow();
+        var known = Native.VisibleWindows().Select(w => w.Handle).ToHashSet();
+        if (!Native.ShellOpenNoActivate(target, showCmd: 7)) // SW_SHOWMINNOACTIVE
+            throw new CommandError("open_failed", $"\"{target}\" nahi khula");
+        IntPtr fresh = IntPtr.Zero;
+        var restored = false;
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < 4000)
+        {
+            Thread.Sleep(150);
+            fresh = Native.VisibleWindows().Select(w => w.Handle)
+                .FirstOrDefault(h => !known.Contains(h));
+            var fg = Native.GetForegroundWindow();
+            if (fg != before && before != IntPtr.Zero && fg != IntPtr.Zero && !known.Contains(fg))
+            {
+                // Nayi window ne focus chheena: use minimize karo — Windows
+                // pichli (malik ki) window ko wapas active karta hai.
+                ShowWindow(fg, 7); // SW_SHOWMINNOACTIVE
+                Thread.Sleep(120);
+                if (Native.GetForegroundWindow() != before) ShowWindow(fg, 6); // SW_MINIMIZE
+                Thread.Sleep(150);
+                restored = Native.GetForegroundWindow() == before;
+                fresh = fg;
+                break;
+            }
+            if (fresh != IntPtr.Zero && sw.ElapsedMilliseconds > 1500) break;
+        }
+        var stayed = Native.GetForegroundWindow() == before;
+        return (stayed, restored, fresh);
+    }
 }

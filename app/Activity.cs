@@ -21,6 +21,13 @@ public static class Activity
     public static string Next { get; private set; } = "";
     public static string Goal { get; private set; } = "";
     public static string Using { get; private set; } = "";      // agent ki apni baat: "Chrome + Muse extension"
+    public static string Agent { get; private set; } = "";
+    public static void SetAgent(string agent)
+    {
+        if (agent == Agent) return;
+        Agent = agent;
+        Changed?.Invoke();
+    }
     public static string TargetApp { get; private set; } = "";  // app khud: "Chrome — GitHub"
     public static string TargetKind { get; private set; } = ""; // browser / terminal / app / files
     public static IntPtr TargetHandle { get; private set; }
@@ -142,7 +149,7 @@ public static class Activity
 // (250ms me ek baar se zyada nahi), aur sirf jab dikh raha ho.
 public sealed class ActivityPanel : Form
 {
-    private const int W = 360;
+    private int W = 360;                       // chhota/bada: header ka ⤢ button
     private const int Pad = 16;
     private readonly System.Windows.Forms.Timer _coalesce = new() { Interval = 250 };
     private readonly System.Windows.Forms.Timer _spin = new() { Interval = 60 };
@@ -151,7 +158,13 @@ public sealed class ActivityPanel : Form
     private readonly Action _togglePause;
     private bool _dirty;
     private float _spinAngle;
-    private Rectangle _pauseRect, _closeRect;
+    private Rectangle _pauseRect, _closeRect, _sizeRect, _yesRect, _leaseRect, _noRect,
+        _revokeRect, _readRect, _updateRect;
+    private bool _compact;
+    public Action? UpdateClicked;
+    public Func<bool>? ReadOnlyState;
+    public Action? ToggleReadOnly;
+    public string UpdateText = "";
     private bool _dragging;
     private Point _dragFrom;
 
@@ -174,13 +187,23 @@ public sealed class ActivityPanel : Form
             | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
 
         Activity.Changed += () => { _dirty = true; };
+        Permission.Changed += () => { _dirty = true; };
         _coalesce.Tick += (_, _) =>
         {
+            if (Permission.LeaseActive) _dirty = true;
             if (!_dirty || !Visible) return;
             _dirty = false;
             Relayout();
         };
         _coalesce.Start();
+        // Mouse wheel / kinare se lambai: Ctrl+wheel par chaudai badlo.
+        MouseWheel += (_, e) =>
+        {
+            if ((ModifierKeys & Keys.Control) == 0) return;
+            W = Math.Clamp(W + Math.Sign(e.Delta) * 30, 280, 560);
+            Width = W;
+            Relayout();
+        };
         _spin.Tick += (_, _) =>
         {
             if (!Visible) return;
@@ -292,7 +315,14 @@ public sealed class ActivityPanel : Form
                 paused ? Theme.Danger : working ? Theme.AccentBright : Theme.Muted);
 
             _closeRect = new Rectangle(W - Pad - 20, y, 20, 20);
-            _pauseRect = new Rectangle(_closeRect.Left - 70, y - 1, 64, 22);
+            _sizeRect = new Rectangle(_closeRect.Left - 24, y, 20, 20);
+            _pauseRect = new Rectangle(_sizeRect.Left - 70, y - 1, 64, 22);
+            using (var sz = new Pen(Theme.Muted, 1.4f))
+            {
+                var b = Rectangle.Inflate(_sizeRect, -5, -5);
+                if (_compact) g.DrawRectangle(sz, b);
+                else g.DrawLine(sz, b.Left, b.Bottom - 2, b.Right, b.Bottom - 2);
+            }
             using (var path = Theme.Rounded(_pauseRect, 11))
             using (var fill = new SolidBrush(paused ? Theme.Accent : Theme.Surface2))
                 g.FillPath(fill, path);
@@ -303,6 +333,64 @@ public sealed class ActivityPanel : Form
             g.DrawLine(x, _closeRect.Right - 6, _closeRect.Top + 6, _closeRect.Left + 6, _closeRect.Bottom - 6);
         }
         y += 34;
+
+        // --- Ijazat ka sawaal: sabse upar, peela kinara, teen button.
+        if (Permission.Pending is { } ask)
+        {
+            using var qFont = new Font("Segoe UI", 9.5f);
+            var qSize = TextRenderer.MeasureText(g, ask.Question, qFont, new Size(inner - 24, 300), TextFormatFlags.WordBreak);
+            var h = 30 + qSize.Height + 40;
+            if (draw)
+            {
+                var rect = new Rectangle(Pad, y, inner, h);
+                using var path = Theme.Rounded(rect, 10);
+                using var fill = new SolidBrush(Color.FromArgb(0x2A, 0x22, 0x10));
+                g.FillPath(fill, path);
+                using var pen = new Pen(Theme.Warning, 1.4f);
+                g.DrawPath(pen, path);
+                using var lf = new Font("Segoe UI Semibold", 7.5f);
+                TextRenderer.DrawText(g, $"IJAZAT CHAHIYE · {ask.Agent}", lf, new Point(rect.Left + 12, rect.Top + 8), Theme.Warning);
+                TextRenderer.DrawText(g, ask.Question, qFont, new Rectangle(rect.Left + 12, rect.Top + 24, inner - 24, qSize.Height + 2),
+                    Theme.Text, TextFormatFlags.WordBreak);
+                var by = rect.Bottom - 34;
+                _yesRect = new Rectangle(rect.Left + 12, by, 70, 24);
+                _leaseRect = new Rectangle(_yesRect.Right + 8, by, 110, 24);
+                _noRect = new Rectangle(_leaseRect.Right + 8, by, 60, 24);
+                Pill(g, _yesRect, "Haan", Theme.Accent);
+                Pill(g, _leaseRect, "10 min tak haan", Theme.Surface2);
+                Pill(g, _noRect, "Na", Theme.Danger);
+            }
+            y += h + 8;
+        }
+        else { _yesRect = _leaseRect = _noRect = Rectangle.Empty; }
+
+        // --- Lease / read-only / agent: ek patli line
+        if (draw)
+        {
+            using var small = new Font("Segoe UI", 8.5f);
+            var ro = ReadOnlyState?.Invoke() ?? false;
+            var x = Pad;
+            var agentText = Activity.Agent.Length > 0 ? "Agent: " + Activity.Agent : "Agent: —";
+            TextRenderer.DrawText(g, agentText, small, new Point(x, y + 3), Theme.Muted);
+            x += TextRenderer.MeasureText(agentText, small).Width + 8;
+            _readRect = new Rectangle(x, y, ro ? 92 : 74, 22);
+            Pill(g, _readRect, ro ? "Sirf-dekhna ✓" : "Sirf-dekhna", ro ? Theme.Warning : Theme.Surface2);
+            if (Permission.LeaseActive)
+            {
+                var left = Permission.LeaseLeft;
+                _revokeRect = new Rectangle(W - Pad - 120, y, 120, 22);
+                Pill(g, _revokeRect, $"Lease {left.Minutes}:{left.Seconds:00} · Roko", Theme.Danger);
+            }
+            else _revokeRect = Rectangle.Empty;
+        }
+        y += 30;
+
+        if (_compact)
+        {
+            var line = Activity.Doing.Length > 0 ? Activity.Doing : working ? "Command chal raha hai…" : "Taiyaar";
+            y = Section(g, draw, y, inner, "ABHI", line, Theme.Text, Theme.Accent);
+            return y + 4;
+        }
 
         if (Activity.Goal.Length > 0)
             y = Section(g, draw, y, inner, "LAKSHYA", Activity.Goal, Theme.Text, null);
@@ -368,11 +456,26 @@ public sealed class ActivityPanel : Form
         if (draw)
         {
             using var tiny = new Font("Segoe UI", 7.5f);
-            TextRenderer.DrawText(g, "Ctrl+Alt+P = turant Pause  ·  ghaseet kar jagah badlo",
-                tiny, new Point(Pad, y + 2), Color.FromArgb(0x5C, 0x67, 0x7D));
+            TextRenderer.DrawText(g, $"v{Program.Version} · Ctrl+Alt+P = turant Pause",
+                tiny, new Point(Pad, y + 5), Color.FromArgb(0x5C, 0x67, 0x7D));
+            var label = UpdateText.Length > 0 ? UpdateText : "Update dekho";
+            using var small = new Font("Segoe UI", 8.5f);
+            var uw = TextRenderer.MeasureText(label, small).Width + 22;
+            _updateRect = new Rectangle(W - Pad - uw, y, uw, 22);
+            Pill(g, _updateRect, label, UpdateText.StartsWith("Naya") ? Theme.Accent : Theme.Surface2);
         }
-        y += 24;
+        y += 28;
         return y + 6;
+    }
+
+    private static void Pill(Graphics g, Rectangle r, string text, Color fill)
+    {
+        using var path = Theme.Rounded(r, r.Height / 2);
+        using var b = new SolidBrush(fill);
+        g.FillPath(b, path);
+        using var f = new Font("Segoe UI Semibold", 8.5f);
+        TextRenderer.DrawText(g, text, f, r, Theme.Text,
+            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
     }
 
     private static int Section(Graphics g, bool draw, int y, int inner, string label,
@@ -410,6 +513,20 @@ public sealed class ActivityPanel : Form
         base.OnMouseDown(e);
         if (e.Button != MouseButtons.Left) return;
         if (_pauseRect.Contains(e.Location)) { _togglePause(); _dirty = true; return; }
+        if (_yesRect.Contains(e.Location)) { Permission.Answer(1); return; }
+        if (_leaseRect.Contains(e.Location)) { Permission.Answer(2); return; }
+        if (_noRect.Contains(e.Location)) { Permission.Answer(0); return; }
+        if (_revokeRect.Contains(e.Location)) { Permission.Revoke(); return; }
+        if (_readRect.Contains(e.Location)) { ToggleReadOnly?.Invoke(); _dirty = true; return; }
+        if (_updateRect.Contains(e.Location)) { UpdateClicked?.Invoke(); return; }
+        if (_sizeRect.Contains(e.Location))
+        {
+            _compact = !_compact;
+            W = _compact ? 300 : 360;
+            Width = W;
+            Relayout();
+            return;
+        }
         if (_closeRect.Contains(e.Location)) { Hide(); return; }
         _dragging = true;
         _dragFrom = e.Location;
@@ -418,8 +535,8 @@ public sealed class ActivityPanel : Form
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
-        Cursor = _pauseRect.Contains(e.Location) || _closeRect.Contains(e.Location)
-            ? Cursors.Hand : Cursors.Default;
+        var hot = new[] { _pauseRect, _closeRect, _sizeRect, _yesRect, _leaseRect, _noRect, _revokeRect, _readRect, _updateRect };
+        Cursor = hot.Any(r => r.Contains(e.Location)) ? Cursors.Hand : Cursors.Default;
         if (!_dragging) return;
         Location = new Point(Left + e.X - _dragFrom.X, Top + e.Y - _dragFrom.Y);
     }

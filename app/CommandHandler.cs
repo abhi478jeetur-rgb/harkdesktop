@@ -19,6 +19,17 @@ public sealed class CommandHandler
     private readonly Action<string> _onStart;    // glow + floating button on
     private readonly Action<string> _onEnd;      // glow band (1.5s baad)
     private readonly Action<int, int, bool> _onMarker; // click/type nishaan (x, y, typing)
+    public Action<Point, int>? OnGlide;                  // agent cursor ko wahan chalao (rukta hai)
+    public Action<string, bool>? OnNotify;               // tray khabar (text, galti?)
+    private static readonly HashSet<string> WriteCmds = new()
+    {
+        "tap", "click", "type", "key", "scroll", "open_app", "shell", "batch", "workflow",
+        "focus_window", "file_put", "file_get",
+    };
+    private static readonly HashSet<string> ReadCmds = new()
+    {
+        "screen", "screenshot", "screenshot_chunk", "windows", "list_files", "wait_for", "outcome", "file_info",
+    };
 
     public CommandHandler(Config cfg, Func<bool> isPaused, Action<string> onActivity,
         Action<string> onCommandStart, Action<string> onCommandEnd,
@@ -37,6 +48,48 @@ public sealed class CommandHandler
         if (cmd == "status") return Status();
         // Agent apni soch batata hai — Pause me bhi chalta hai (sirf panel badalta hai).
         if (cmd is "plan" or "narrate") return Plan(args);
+        if (cmd == "outcome")
+            return Outcomes.Query(args["rid"]?.GetValue<string>() ?? throw new CommandError("bad_args", "rid chahiye"));
+        if (cmd == "screenshot_chunk")
+            return ShotStore.Chunk(args["shot_id"]?.GetValue<string>() ?? "", args["index"]?.GetValue<int>() ?? -1);
+        var agent = (args["_agent"]?.GetValue<string>() ?? "agent").Trim();
+        if (agent.Length > 40) agent = agent[..40];
+        if (_cfg.BlockedAgents.Contains(agent, StringComparer.OrdinalIgnoreCase))
+            throw new CommandError("AGENT_REVOKED", $"\"{agent}\" ka haath malik ne band kiya hai");
+        if (_cfg.ReadOnly && !ReadCmds.Contains(cmd))
+            throw new CommandError("READ_ONLY", "malik ne sirf-dekhna (read-only) chalu kiya hai — control band hai");
+        Activity.SetAgent(agent);
+        // Duplicate-rok: wahi _rid dobara aaye to dobara mat chalao.
+        var rid = args["_rid"]?.GetValue<string>();
+        if (rid != null && !Outcomes.ValidRid(rid)) rid = null;
+        if (rid != null && WriteCmds.Contains(cmd) && !Outcomes.TryBegin(rid, out var seen))
+            return seen;
+        try
+        {
+            var res = ExecuteInner(cmd, args);
+            if (rid != null && WriteCmds.Contains(cmd))
+            {
+                Outcomes.Finish(rid, res, null);
+                if (res is JsonObject o && o["outcome"] == null) o["outcome"] = "sent";
+            }
+            return res;
+        }
+        catch (CommandError e)
+        {
+            if (rid != null && WriteCmds.Contains(cmd)) Outcomes.Finish(rid, null, $"[{e.Code}] {e.Message}");
+            if (e.Code is "PERMISSION_TIMEOUT" or "UAC_PENDING" or "BACKGROUND_NEEDS_FOREGROUND" or "WRONG_WINDOW")
+                OnNotify?.Invoke("Agent atka: " + e.Message, true);
+            throw;
+        }
+        catch (Exception e)
+        {
+            if (rid != null && WriteCmds.Contains(cmd)) Outcomes.Finish(rid, null, e.Message);
+            throw;
+        }
+    }
+
+    private JsonNode ExecuteInner(string cmd, JsonObject args)
+    {
         if (_isPaused())
             throw new CommandError("PAUSED", "PC par Pause chalu hai — tray se Resume karo");
         _onActivity(cmd);
@@ -64,6 +117,10 @@ public sealed class CommandHandler
                 "batch" or "workflow" => Batch(args),
                 "windows" => Windows(),
                 "focus_window" => FocusWindow(args),
+                "file_put" => FileTransfer.Upload(_cfg, args, _onActivity),
+                "file_get" => FileTransfer.Download(_cfg, args, _onActivity),
+                "ask" => AskOwner(args),
+                "file_info" => FileInfoCmd(args),
                 _ => throw new CommandError("unknown_cmd", $"ye command nahi hai: {cmd}"),
             };
             ok = true;
@@ -99,6 +156,10 @@ public sealed class CommandHandler
         string? S(string k) => args[k]?.GetValue<string>();
         if (args["clear"]?.GetValue<bool>() == true) Activity.Clear();
         Activity.SetPlan(S("goal"), S("doing"), S("not_doing"), S("next"), S("using"));
+        if (args["done"]?.GetValue<bool>() == true)
+            OnNotify?.Invoke("Kaam khatam: " + (S("doing") ?? Activity.Goal), false);
+        if (args["stuck"]?.GetValue<bool>() == true)
+            OnNotify?.Invoke("Agent atka: " + (S("not_doing") ?? S("doing") ?? ""), true);
         return new JsonObject { ["ok"] = true, ["note"] = "panel par dikh raha hai" };
     }
 
@@ -150,6 +211,41 @@ public sealed class CommandHandler
         return (snap, match.Handle != Native.GetForegroundWindow());
     }
 
+    // Mouse/keyboard ka raasta: sirf malik ki ijazat se (panel par Haan/Na).
+    // Ijazat mili to window saamne, aur pakka kiya ki sach me saamne aayi.
+    private void GainForeground(ScreenReader.Snapshot snap, string what, JsonObject args)
+    {
+        if (!(args["allow_foreground"]?.GetValue<bool>() ?? false)) NeedForeground(what);
+        var agent = args["_agent"]?.GetValue<string>() ?? "agent";
+        Activity.SetPlan(null, null, $"Ijazat ka intezaar: {what}", null, null);
+        if (!Permission.Request($"{what} — iske liye \"{snap.Title}\" ko kuch pal saamne laana hoga aur asli mouse/keyboard chalega.", agent))
+            throw new CommandError("PERMISSION_DENIED", "malik ne mana kiya — kuch nahi chhua");
+        Native.SetForegroundWindow(snap.Handle);
+        Thread.Sleep(350);
+        if (Native.GetForegroundWindow() != snap.Handle)
+            throw new CommandError("FOCUS_FAILED", $"\"{snap.Title}\" saamne nahi aayi (Windows ne roka) — kuch type/click nahi kiya");
+    }
+
+    private JsonObject FileInfoCmd(JsonObject args)
+    {
+        var path = PathGuard.Resolve(_cfg, args["path"]?.GetValue<string>(), forWrite: false);
+        var fi = new FileInfo(path);
+        if (!fi.Exists) throw new CommandError("not_found", $"file nahi mili: {path}");
+        return new JsonObject { ["path"] = path, ["size"] = fi.Length, ["modified"] = fi.LastWriteTime.ToString("o") };
+    }
+
+    private JsonObject AskOwner(JsonObject args)
+    {
+        var q = args["question"]?.GetValue<string>() ?? throw new CommandError("bad_args", "question chahiye");
+        var yes = Permission.Request(q.Length > 200 ? q[..200] : q, args["_agent"]?.GetValue<string>() ?? "agent");
+        return new JsonObject { ["answer"] = yes ? "haan" : "na" };
+    }
+
+    private void Glide(int x, int y, int width = 24)
+    {
+        try { OnGlide?.Invoke(new Point(x, y), width); } catch { }
+    }
+
     private static void NeedForeground(string what) =>
         throw new CommandError("BACKGROUND_NEEDS_FOREGROUND",
             $"{what} background me pattern se nahi hua — mouse/keyboard lagega, " +
@@ -190,13 +286,6 @@ public sealed class CommandHandler
     {
         var (snap, background) = CaptureTarget(args);
         EnsureUsable(snap);
-        var allowForeground = args["allow_foreground"]?.GetValue<bool>() ?? false;
-        if (background && allowForeground)
-        {
-            Native.SetForegroundWindow(snap.Handle);
-            Thread.Sleep(350);
-            background = false;
-        }
         AutomationElement? el = null;
         if (args["ref"]?.GetValue<string>() is string refName) el = _screen.ResolveRef(refName);
         else if (args["text"]?.GetValue<string>() is string text)
@@ -211,27 +300,46 @@ public sealed class CommandHandler
             var rect = el.BoundingRectangle;
             var cx = (int)(rect.Left + rect.Width / 2);
             var cy = (int)(rect.Top + rect.Height / 2);
+            Glide(cx, cy, (int)Math.Max(8, Math.Min(rect.Width, rect.Height)));
             // Pattern pehle: cursor/focus chhine bina kaam ho jata hai.
             if (!right && TryPattern(el))
             {
-                if (!background) _onMarker(cx, cy, false);
-                return AfterAction($"tap ho gaya: {name}", snap.Handle);
+                _onMarker(cx, cy, false);
+                return AfterAction($"tap ho gaya: {name} (pattern, cursor nahi hila)", snap.Handle);
             }
-            if (background) NeedForeground($"\"{name}\" par click");
-            _onMarker(cx, cy, false);
-            Input.Click(cx, cy, right);
-            return AfterAction($"tap ho gaya: {name}", snap.Handle);
+            return PointerClick(snap, background, cx, cy, right, $"\"{name}\" par click", args);
         }
         if (args["x"] != null && args["y"] != null)
         {
-            if (background) NeedForeground("coordinate click");
             var x = args["x"]!.GetValue<int>();
             var y = args["y"]!.GetValue<int>();
-            _onMarker(x, y, false);
-            Input.Click(x, y, right);
-            return AfterAction("coordinate tap ho gaya", snap.Handle);
+            Glide(x, y);
+            return PointerClick(snap, background, x, y, right, "coordinate click", args);
         }
         throw new CommandError("bad_args", "tap ke liye ref, text ya x/y chahiye");
+    }
+
+    // Pehle agent ka apna cursor (posted click, asli cursor nahi hilta);
+    // na chale to ijazat lekar asli click, aur cursor wapas wahin.
+    private JsonObject PointerClick(ScreenReader.Snapshot snap, bool background,
+        int x, int y, bool right, string what, JsonObject args)
+    {
+        var (ok, why) = BackgroundInput.Click(snap.Handle, x, y, right);
+        if (ok)
+        {
+            _onMarker(x, y, false);
+            return AfterAction($"{what} ho gaya (agent cursor, aapka cursor nahi hila)", snap.Handle);
+        }
+        Log.Write($"posted click nahi chala: {why}");
+        if (background || !(args["allow_foreground"]?.GetValue<bool>() ?? false))
+            GainForeground(snap, what + $" ({why})", args);
+        else if (!Permission.Request($"{what} — asli mouse chalega ({why}).", args["_agent"]?.GetValue<string>() ?? "agent"))
+            throw new CommandError("PERMISSION_DENIED", "malik ne mana kiya — kuch nahi chhua");
+        if (Native.GetForegroundWindow() != snap.Handle)
+            throw new CommandError("WRONG_WINDOW", "click se pehle window badal gayi — click nahi kiya");
+        _onMarker(x, y, false);
+        Input.Click(x, y, right);
+        return AfterAction($"{what} ho gaya (asli mouse, ijazat se; cursor wapas rakha)", snap.Handle);
     }
 
     private static bool TryPattern(AutomationElement el)
@@ -258,13 +366,6 @@ public sealed class CommandHandler
         var append = args["append"]?.GetValue<bool>() ?? false;
         var (snap, background) = CaptureTarget(args);
         EnsureUsable(snap);
-        var allowForeground = args["allow_foreground"]?.GetValue<bool>() ?? false;
-        if (background && allowForeground)
-        {
-            Native.SetForegroundWindow(snap.Handle);
-            Thread.Sleep(350);
-            background = false;
-        }
         AutomationElement? el = null;
         if (args["ref"]?.GetValue<string>() is string refName) el = _screen.ResolveRef(refName);
         if (el != null)
@@ -287,7 +388,7 @@ public sealed class CommandHandler
                 }
             }
             catch { }
-            if (background) NeedForeground("is field me type");
+            if (background) { GainForeground(snap, "is field me type", args); background = false; }
             try { el.Focus(); } catch { }
             Thread.Sleep(120);
             if (!append)
@@ -299,11 +400,26 @@ public sealed class CommandHandler
         }
         else
         {
-            if (background) NeedForeground("type (ref ke bina keyboard hi raasta hai)");
+            if (background) { GainForeground(snap, "type (ref ke bina keyboard hi raasta hai)", args); background = false; }
             MarkType(null);
         }
-        Input.TypeText(text);
+        // Khidki pakki: har chhote tukde se pehle jaancho ki wahi window saamne hai.
+        // Galat window me ek akshar bhi nahi.
+        var typed = 0;
+        foreach (var piece in Chunk(text, 16))
+        {
+            if (Native.GetForegroundWindow() != snap.Handle)
+                throw new CommandError("WRONG_WINDOW",
+                    $"type ke beech window badal gayi — {typed}/{text.Length} akshar hi gaye, baaki roke");
+            Input.TypeText(piece);
+            typed += piece.Length;
+        }
         return AfterAction("type ho gaya", snap.Handle);
+    }
+
+    private static IEnumerable<string> Chunk(string s, int n)
+    {
+        for (var i = 0; i < s.Length; i += n) yield return s.Substring(i, Math.Min(n, s.Length - i));
     }
 
     // Type ka nishaan: caret mile to wahan, warna element ke beech me,
@@ -342,13 +458,9 @@ public sealed class CommandHandler
         {
             var (snap, background) = CaptureTarget(args);
             EnsureUsable(snap);
-            if (background && !(args["allow_foreground"]?.GetValue<bool>() ?? false))
-                NeedForeground($"key \"{keys}\"");
-            if (background)
-            {
-                Native.SetForegroundWindow(snap.Handle);
-                Thread.Sleep(350);
-            }
+            if (background) GainForeground(snap, $"key \"{keys}\"", args);
+            if (Native.GetForegroundWindow() != snap.Handle)
+                throw new CommandError("WRONG_WINDOW", "key se pehle window badal gayi — key nahi dabayi");
         }
         Input.PressCombo(keys);
         return AfterAction($"key dab gayi: {keys}");
@@ -359,13 +471,7 @@ public sealed class CommandHandler
         var direction = args["direction"]?.GetValue<string>() ?? "down";
         var (snap, background) = CaptureTarget(args);
         EnsureUsable(snap);
-        if (background && !(args["allow_foreground"]?.GetValue<bool>() ?? false))
-            NeedForeground("scroll");
-        if (background)
-        {
-            Native.SetForegroundWindow(snap.Handle);
-            Thread.Sleep(350);
-        }
+        if (background) { GainForeground(snap, "scroll", args); background = false; }
         int x, y;
         if (args["ref"]?.GetValue<string>() is string refName)
         {
@@ -414,7 +520,8 @@ public sealed class CommandHandler
         }
         using var owned = bitmap;
         // Chhoti tasveer = jawab beech me tootta nahi, raftaar bhi tez.
-        var scale = Math.Min(1.0, 960.0 / bounds.Width);
+        var maxW = Math.Clamp(args["max_width"]?.GetValue<int>() ?? 800, 320, 1600);
+        var scale = Math.Min(1.0, (double)maxW / bounds.Width);
         var w = (int)(bounds.Width * scale);
         var h = (int)(bounds.Height * scale);
         using var small = new Bitmap(bitmap, w, h);
@@ -423,12 +530,20 @@ public sealed class CommandHandler
             .First(c => c.FormatID == ImageFormat.Jpeg.Guid);
         using var encoderParams = new EncoderParameters(1);
         encoderParams.Param[0] = new EncoderParameter(
-            System.Drawing.Imaging.Encoder.Quality, 65L);
+            System.Drawing.Imaging.Encoder.Quality, (long)Math.Clamp(args["quality"]?.GetValue<int>() ?? 60, 30, 90));
         small.Save(ms, encoder, encoderParams);
+        var bytes = ms.ToArray();
+        // Tukdon me: jawab chhota rehta hai, beech me tootta nahi.
+        var shotId = ShotStore.Put(bytes);
+        var first = ShotStore.Chunk(shotId, 0);
         return new JsonObject
         {
             ["format"] = "jpeg",
-            ["base64"] = Convert.ToBase64String(ms.ToArray()),
+            ["shot_id"] = shotId,
+            ["chunks"] = ShotStore.Chunks(bytes.Length),
+            ["bytes"] = bytes.Length,
+            ["sha256"] = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)).ToLowerInvariant(),
+            ["base64"] = first["base64"]!.GetValue<string>(), // sirf pehla tukda
             ["width"] = w,
             ["height"] = h,
             ["screen_width"] = bounds.Width,
@@ -446,11 +561,20 @@ public sealed class CommandHandler
             throw new CommandError("LOCKED", "PC lock hai");
         var background = args["background"]?.GetValue<bool>() ?? false;
         Activity.SetTargetText(Activity.KindOf(Path.GetFileNameWithoutExtension(name)), "khol raha: " + name);
+        if (background)
+        {
+            var (stayed, restored, win) = QuietLaunch.Launch(name);
+            var res = AfterAction(stayed
+                ? (restored ? $"{name} khula; usne focus chheena tha, peeche bhej kar aapki window wapas ki" : $"{name} background me khula, aapka focus nahi hila")
+                : $"{name} khula par focus wapas nahi la paya — app ne zabardasti saamne aaya");
+            res["background"] = stayed;
+            res["focus_restored"] = restored;
+            if (win != IntPtr.Zero) res["new_window"] = Native.WindowTitle(win);
+            return res;
+        }
         try
         {
-            // Background: window khule par focus na chhine (har app maanta nahi).
-            if (!background || !Native.ShellOpenNoActivate(name))
-                Process.Start(new ProcessStartInfo(name) { UseShellExecute = true });
+            Process.Start(new ProcessStartInfo(name) { UseShellExecute = true });
         }
         catch (Exception e)
         {

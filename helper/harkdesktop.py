@@ -24,7 +24,7 @@ Commands:
   key <pc> ctrl+s                  key combo (enter, esc, alt+tab, ctrl+shift+t...)
   scroll <pc> [up|down] [--ref @e3]
   screenshot <pc> <outfile> [--window <title> | --process <naam>]
-                                   JPEG tasveer file me (960px, halki)
+                                   JPEG tasveer file me (800px, tukdon me + sha256 jaanch)
   open <pc> [--background] <app-naam...>
                                    naam se app kholo (path do to path se);
                                    --background = focus chhine bina kholne ki koshish
@@ -39,7 +39,17 @@ Commands:
   status <pc>                      PC ki haalat (window, shell toggle, aadi)
   plan <pc> [--goal ..] [--doing ..] [--not-doing ..] [--next ..] [--using ..] [--clear]
                                    Live panel par agent ki soch dikhao
+  ask <pc> "<sawaal>"              malik se panel par Haan/Na poochho
+  outcome <pc> <rid>               likhne wale command ka nateeja: sent/running/failed/not_sent
+  put <pc> <local-file> [pc-path]  file PC par bhejo (resume, Downloads/HarkDesktop default)
+  get <pc> <pc-file> <local-file>  PC se file lao (resume)
+  route save <pc> <naam> @steps.json | route run <pc> <naam> [--confirm] | route list <pc>
+                                   safal raasta yaad rakho, dobara chalao
   cmd <pc> <cmd> [json-args]       koi bhi desktop command seedha
+
+Outcome pakka: har likhne wale command (tap/type/key/shell/open/batch...)
+ke saath helper ek _rid bhejta hai. Judav toote to helper dobara NAHI
+bhejta — "outcome" se poochh kar batata hai: sent / not_sent / unknown.
 
 Screen jawab: {window, process, lines: ["@e12 [button] \\"Save\\" tap"],
 diff: {added, removed}, settled}. Har action ke jawab me settled flag +
@@ -62,6 +72,8 @@ Exit code: 0 theek, 1 galti, 2 istemal/config ki galti,
 """
 
 import base64
+import hashlib
+import uuid
 import http.client
 import json
 import os
@@ -132,7 +144,7 @@ def request(method, path, body=None, timeout_s=45, retries=0):
 def _request_once(method, path, body=None, timeout_s=45):
     relay, token = config()
     data = None
-    headers = {"Authorization": f"Bearer {token}", "User-Agent": "HarkDesktopHelper/0.2.0"}
+    headers = {"Authorization": f"Bearer {token}", "User-Agent": "HarkDesktopHelper/0.4.0"}
     if body is not None:
         data = json.dumps(body).encode("utf-8")
         headers["Content-Type"] = "application/json"
@@ -195,18 +207,55 @@ def print_json(value):
 READ_ONLY_CMDS = {"screen", "windows", "status", "screenshot", "list_files"}
 
 
+READ_ONLY_CMDS |= {"screenshot_chunk", "outcome", "wait_for", "plan", "file_info"}
+AGENT = os.environ.get("HARKDESKTOP_AGENT", "Hark")
+
+
 def send_command(device, cmd, args, timeout_ms=None):
+    args = dict(args or {})
+    args.setdefault("_agent", AGENT)
+    write = cmd not in READ_ONLY_CMDS and cmd not in ("status", "ask")
+    rid = None
+    if write:
+        rid = args.setdefault("_rid", uuid.uuid4().hex[:20])
     body = {"device": device, "cmd": cmd, "args": args}
     timeout_s = 45
     if timeout_ms:
         body["timeout_ms"] = int(timeout_ms)
         timeout_s = int(timeout_ms) / 1000 + 15
-    status, data = request(
-        "POST", "/command", body, timeout_s=timeout_s,
-        retries=2 if cmd in READ_ONLY_CMDS else 0,
-    )
+    if not write:
+        status, data = request("POST", "/command", body, timeout_s=timeout_s,
+                               retries=2 if cmd in READ_ONLY_CMDS else 0)
+        ensure_ok(status, data)
+        return data.get("result")
+    # Likhne wala: kabhi andha dobara nahi. Judav toote to PC se poochho.
+    try:
+        status, data = _request_once("POST", "/command", body, timeout_s)
+    except TransportError as e:
+        print(f"judav toota ({e}) — PC se poochh raha hoon ki command chala ya nahi...",
+              file=sys.stderr)
+        verdict = check_outcome(device, rid)
+        print_json(verdict)
+        raise SystemExit(4 if verdict.get("outcome") == "unknown" else 1)
     ensure_ok(status, data)
     return data.get("result")
+
+
+def check_outcome(device, rid):
+    for attempt in range(4):
+        try:
+            status, data = _request_once(
+                "POST", "/command",
+                {"device": device, "cmd": "outcome", "args": {"rid": rid}}, 30)
+            if data.get("ok"):
+                res = data.get("result") or {}
+                if res.get("outcome") != "running":
+                    return res
+        except TransportError:
+            pass
+        time.sleep(1.5 * (attempt + 1))
+    return {"rid": rid, "outcome": "unknown",
+            "note": "PC se pakka jawab nahi mila — dobara mat bhejo, pehle screen dekho"}
 
 
 def need(args, count, usage):
@@ -417,6 +466,17 @@ def cmd_screenshot(args):
         raw = base64.b64decode(encoded, validate=True)
     except (ValueError, base64.binascii.Error) as e:
         fail(f"screenshot base64 theek nahi hai: {e}")
+    # v0.4+: tasveer tukdon me — baaki tukde alag (retry surakshit) mangao.
+    if isinstance(result, dict) and result.get("shot_id") and int(result.get("chunks", 1)) > 1:
+        parts = [raw]
+        for i in range(1, int(result["chunks"])):
+            chunk = send_command(args[0], "screenshot_chunk",
+                                 {"shot_id": result["shot_id"], "index": i})
+            parts.append(base64.b64decode(chunk["base64"], validate=True))
+        raw = b"".join(parts)
+    if isinstance(result, dict) and result.get("sha256"):
+        if hashlib.sha256(raw).hexdigest() != result["sha256"]:
+            fail("screenshot ke tukde jode par sha256 nahi mila — dobara lo")
     outfile = rest[0]
     parent = os.path.dirname(os.path.abspath(outfile))
     os.makedirs(parent, exist_ok=True)
@@ -550,8 +610,8 @@ def cmd_plan(args):
     i = 0
     while i < len(rest):
         flag = rest[i]
-        if flag == "--clear":
-            body["clear"] = True
+        if flag in ("--clear", "--done", "--stuck"):
+            body[flag[2:]] = True
             i += 1
         elif flag in flags and i + 1 < len(rest):
             body[flags[flag]] = rest[i + 1]
@@ -642,6 +702,147 @@ def cmd_batch(args):
         raise SystemExit(3)
 
 
+def cmd_ask(args):
+    need(args, 2, 'ask <pc> "<sawaal>"')
+    print_json(send_command(args[0], "ask", {"question": " ".join(args[1:])}, timeout_ms=60000))
+
+
+def cmd_outcome(args):
+    need(args, 2, "outcome <pc> <rid>")
+    print_json(send_command(args[0], "outcome", {"rid": args[1]}))
+
+
+def _file_sign(op, **extra):
+    status, data = request("POST", "/files/sign", {"op": op, **extra}, retries=2)
+    ensure_ok(status, data)
+    return data
+
+
+def _http(method, url, data=None, timeout=300):
+    req = urllib.request.Request(url, data=data, method=method,
+                                 headers={"User-Agent": "HarkDesktopHelper/0.4"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def cmd_put(args):
+    need(args, 2, "put <pc> <local-file> [pc-path]")
+    local = args[1]
+    if not os.path.isfile(local):
+        fail(f"file nahi mili: {local}", 2)
+    size = os.path.getsize(local)
+    sign = _file_sign("put", size=size)
+    chunk = int(sign["chunk_size"])
+    have = {}
+    try:
+        st = json.loads(_http("GET", sign["status_url"]))
+        have = {p["index"]: p["size"] for p in st.get("parts", [])}
+    except Exception:
+        pass
+    shas = []
+    with open(local, "rb") as f:
+        for i in range(int(sign["chunks"])):
+            data = f.read(chunk)
+            shas.append(hashlib.sha256(data).hexdigest())
+            if have.get(i) == len(data):
+                continue
+            for attempt in range(4):
+                try:
+                    _http("PUT", sign["url_template"].replace("{index}", str(i)), data)
+                    break
+                except Exception as e:
+                    if attempt == 3:
+                        fail(f"tukda {i} nahi chadha: {e} — dobara chalao, wahin se shuru hoga")
+                    time.sleep(1 + attempt)
+    token = sign["complete_url"].split("t=", 1)[1]
+    body = json.dumps({"key": sign["key"], "token": urllib.request.unquote(token), "size": size,
+                       "chunks": sign["chunks"], "chunk_size": chunk,
+                       "filename": os.path.basename(local), "chunk_sha256": shas}).encode()
+    req = urllib.request.Request(sign["complete_url"], data=body, method="POST",
+                                 headers={"Content-Type": "application/json"})
+    urllib.request.urlopen(req, timeout=60).read()
+    get = _file_sign("get", key=sign["key"])
+    pc_args = {"url_template": get["url_template"], "manifest_url": get["manifest_url"],
+               "name": os.path.basename(local)}
+    if len(args) > 2:
+        pc_args["path"] = " ".join(args[2:])
+    print_json(send_command(args[0], "file_get", pc_args, timeout_ms=110000))
+    try:
+        request("POST", "/files/delete", {"key": sign["key"]})
+    except SystemExit:
+        pass
+
+
+def cmd_get(args):
+    need(args, 3, "get <pc> <pc-file> <local-file>")
+    # Asli aakar ke liye PC se list karo.
+    pc_file, local = args[1], args[2]
+    info = send_command(args[0], "file_info", {"path": pc_file})
+    size = info.get("size") if isinstance(info, dict) else None
+    if size is None:
+        fail("PC par file ka aakar nahi mila — raasta jaancho", 2)
+    sign = _file_sign("put", size=int(size))
+    res = send_command(args[0], "file_put", {
+        "path": pc_file, "url_template": sign["url_template"], "status_url": sign["status_url"],
+        "complete_url": sign["complete_url"], "key": sign["key"], "chunk_size": sign["chunk_size"],
+    }, timeout_ms=110000)
+    get = _file_sign("get", key=sign["key"])
+    manifest = json.loads(_http("GET", get["manifest_url"]))
+    m = manifest.get("manifest", manifest)
+    tmp = local + ".part"
+    with open(tmp, "wb") as f:
+        for i in range(int(m["chunks"])):
+            f.write(_http("GET", get["url_template"].replace("{index}", str(i))))
+    os.replace(tmp, local)
+    print_json({"outcome": "sent", "file": local, "bytes": os.path.getsize(local), "pc": res})
+    try:
+        request("POST", "/files/delete", {"key": sign["key"]})
+    except SystemExit:
+        pass
+
+
+RISKY_WORDS = ("send", "bhejo", "pay", "payment", "delete", "remove", "hatao", "buy", "order", "submit")
+
+
+def cmd_route(args):
+    need(args, 2, "route save|run|list <pc> ...")
+    sub, device = args[0], args[1]
+    if sub == "list":
+        status, data = request("GET", f"/routes?device={urllib.request.quote(device)}", retries=2)
+        print_json(ensure_ok(status, data))
+        return
+    need(args, 3, f"route {sub} <pc> <naam>")
+    name = args[2]
+    if sub == "save":
+        need(args, 4, "route save <pc> <naam> @steps.json")
+        raw = args[3]
+        if raw.startswith("@"):
+            with open(raw[1:], encoding="utf-8") as f:
+                raw = f.read()
+        steps = json.loads(raw)
+        steps = steps.get("steps", steps) if isinstance(steps, dict) else steps
+        status, data = request("POST", "/routes/put",
+                               {"device": device, "name": name, "route": {"steps": steps}})
+        print_json(ensure_ok(status, data))
+        return
+    if sub == "run":
+        status, data = request(
+            "GET", f"/routes/get?device={urllib.request.quote(device)}&name={urllib.request.quote(name)}",
+            retries=2)
+        route = ensure_ok(status, data).get("route", {})
+        steps = route.get("steps", [])
+        risky = [s for s in steps if any(w in json.dumps(s).lower() for w in RISKY_WORDS)]
+        if risky and "--confirm" not in args:
+            print_json({"needs_confirm": True, "risky_steps": risky})
+            fail("is raaste me Send/Pay/Delete jaisa kadam hai — malik se poochh kar --confirm ke saath chalao", 3)
+        result = send_command(device, "batch", {"steps": steps}, timeout_ms=110000)
+        print_json(result)
+        if isinstance(result, dict) and result.get("ok") is False:
+            raise SystemExit(3)
+        return
+    fail(f"route: anjaan sub-command {sub}", 2)
+
+
 def cmd_cmd(args):
     need(args, 2, "cmd <pc> <cmd> [json-args]")
     cmd_args = {}
@@ -678,6 +879,11 @@ COMMANDS = {
     "focus": cmd_focus,
     "status": cmd_status,
     "plan": cmd_plan,
+    "ask": cmd_ask,
+    "outcome": cmd_outcome,
+    "put": cmd_put,
+    "get": cmd_get,
+    "route": cmd_route,
     "cmd": cmd_cmd,
 }
 

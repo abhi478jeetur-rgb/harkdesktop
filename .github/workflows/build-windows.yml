@@ -23,6 +23,20 @@ jobs:
           -p:PublishSingleFile=true
           -p:IncludeNativeLibrariesForSelfExtract=true
           -o publish
+      - name: Selftest (asli Windows par asli vyavhaar)
+        shell: pwsh
+        env:
+          HARK_SELFTEST_OUT: ${{ github.workspace }}\selftest.json
+        run: |
+          $p = Start-Process -FilePath publish\HarkDesktop.exe -ArgumentList "--selftest" -PassThru -Wait
+          Get-Content selftest.json
+          "selftest exit: $($p.ExitCode)"
+          if ($p.ExitCode -ne 0) { throw "selftest me $($p.ExitCode) fail" }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: selftest-report
+          path: selftest.json
       - name: Zip banao
         shell: pwsh
         run: |
@@ -30,7 +44,9 @@ jobs:
           Get-ChildItem publish | ForEach-Object { "{0}  {1} bytes" -f $_.Name, $_.Length }
           Compress-Archive -Path publish/* -DestinationPath HarkDesktop-win-x64.zip
           "zip  {0} bytes" -f (Get-Item HarkDesktop-win-x64.zip).Length
-          Get-FileHash HarkDesktop-win-x64.zip -Algorithm SHA256
+          $h = (Get-FileHash HarkDesktop-win-x64.zip -Algorithm SHA256).Hash.ToLower()
+          "$h  HarkDesktop-win-x64.zip" | Out-File -Encoding ascii -NoNewline HarkDesktop-win-x64.zip.sha256
+          "sha256 $h"
       - uses: actions/upload-artifact@v4
         with:
           name: HarkDesktop-win-x64
@@ -41,6 +57,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create $env:GITHUB_REF_NAME HarkDesktop-win-x64.zip `
+          gh release create $env:GITHUB_REF_NAME HarkDesktop-win-x64.zip HarkDesktop-win-x64.zip.sha256 selftest.json `
             --title "HarkDesktop $env:GITHUB_REF_NAME" `
-            --notes "Windows tray app: zip kholo, HarkDesktop.exe chalao, screen par dikha 6-ank jodi-code agent ko batao (Copy button bhi hai). NAYA v0.3: Hark Live panel (abhi kya, kahaan, kya nahi, aage ki soch, tools) aur kaam wali window ke chaaron taraf chalti neeli roshni. Agent kaam kare to screen kinaare neela glow, click/type par gol nishaan, floating button se ek click me Pause. Background chaal: naam di window par bina focus/cursor chhine kaam. PowerShell ijazat default band hai. SmartScreen chetaavni aaye to More info -> Run anyway (app abhi unsigned hai). Poora setup guide repo ki SKILL.md me hai."
+            --notes "Windows tray app: zip kholo, HarkDesktop.exe chalao, screen par dikha 6-ank jodi-code agent ko batao (Copy button bhi hai). NAYA v0.4: panel se ek-click Update, agent ka apna insaan-jaisa cursor (aapka cursor nahi hilta), panel par Haan/Na ijazat + 10 min lease, sirf-dekhna mode, tukdon me screenshot, outcome pakka (duplicate-rok), file aana-jaana resume ke saath, selftest. v0.3: Hark Live panel (abhi kya, kahaan, kya nahi, aage ki soch, tools) aur kaam wali window ke chaaron taraf chalti neeli roshni. Agent kaam kare to screen kinaare neela glow, click/type par gol nishaan, floating button se ek click me Pause. Background chaal: naam di window par bina focus/cursor chhine kaam. PowerShell ijazat default band hai. SmartScreen chetaavni aaye to More info -> Run anyway (app abhi unsigned hai). Poora setup guide repo ki SKILL.md me hai."

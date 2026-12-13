@@ -590,3 +590,147 @@ public sealed class WindowGlow : LayeredForm
         base.Dispose(disposing);
     }
 }
+
+// Agent ka apna cursor: neela teer jo insaan ki tarah chalta hai —
+// halka mod (bezier), shuru dheere-beech tez-ant dheere (minimum-jerk),
+// doori ke hisaab se samay (Fitts), kabhi-kabhi zara aage nikal kar
+// waapas, aur halki kampan. Malik ka asli cursor kabhi nahi hilta.
+// Click-through layered window; sirf chalte waqt dikhta hai.
+public sealed class GhostCursor : LayeredForm
+{
+    private const int Box = 34;
+    private Point _pos = new(-1, -1);
+    private readonly System.Windows.Forms.Timer _hide = new() { Interval = 2500 };
+    private readonly Random _rng = new();
+    private Bitmap? _arrow;
+
+    public GhostCursor() : base(clickThrough: true)
+    {
+        Size = new Size(Box, Box);
+        _hide.Tick += (_, _) => { _hide.Stop(); Hide(); };
+    }
+
+    public Point Position => _pos;
+
+    // UI thread par chalao. Rukta hai jab tak cursor pahunch na jaye.
+    public void GlideTo(Point target, int targetWidth = 24)
+    {
+        _hide.Stop();
+        if (_pos.X < 0) _pos = new Point(target.X - 160, target.Y + 90);
+        var path = HumanPath.Build(_pos, target, targetWidth, _rng);
+        foreach (var (p, delayMs) in path)
+        {
+            Place(p);
+            Application.DoEvents();
+            if (delayMs > 0) Thread.Sleep(delayMs);
+        }
+        Place(target);
+    }
+
+    public void Press()
+    {
+        // Dabane ka chhota sanket: teer zara chhota, phir wapas.
+        Draw(0.82f);
+        Application.DoEvents();
+        Thread.Sleep(_rng.Next(60, 120));
+        Draw(1f);
+        _hide.Start();
+    }
+
+    private void Place(Point p)
+    {
+        _pos = p;
+        Location = new Point(p.X - 3, p.Y - 2);
+        if (!Visible) ShowNoActivate();
+        Draw(1f);
+    }
+
+    private void Draw(float scale)
+    {
+        _arrow?.Dispose();
+        _arrow = new Bitmap(Box, Box, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+        using (var g = Graphics.FromImage(_arrow))
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(Color.Transparent);
+            g.TranslateTransform(3, 2);
+            g.ScaleTransform(scale, scale);
+            var pts = new PointF[]
+            {
+                new(0, 0), new(0, 21), new(5.5f, 16), new(9.5f, 24.5f),
+                new(13, 23), new(9, 14.5f), new(16, 14.5f),
+            };
+            using var shadow = new SolidBrush(Color.FromArgb(70, 0, 0, 0));
+            g.TranslateTransform(1.5f, 1.5f);
+            g.FillPolygon(shadow, pts);
+            g.TranslateTransform(-1.5f, -1.5f);
+            using var fill = new SolidBrush(Theme.Accent);
+            g.FillPolygon(fill, pts);
+            using var pen = new Pen(Color.White, 1.6f) { LineJoin = LineJoin.Round };
+            g.DrawPolygon(pen, pts);
+        }
+        Render(_arrow, 255, premultiplied: true);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) { _hide.Dispose(); _arrow?.Dispose(); }
+        base.Dispose(disposing);
+    }
+}
+
+// Insaan jaisa raasta: alag class taaki selftest bina window ke parkh sake.
+public static class HumanPath
+{
+    public static List<(Point P, int DelayMs)> Build(Point from, Point to, int targetWidth, Random rng)
+    {
+        var list = new List<(Point, int)>();
+        double dx = to.X - from.X, dy = to.Y - from.Y;
+        var dist = Math.Sqrt(dx * dx + dy * dy);
+        if (dist < 2) { list.Add((to, 0)); return list; }
+        // Fitts: MT = a + b*log2(D/W + 1), halka lognormal pherbadal.
+        var w = Math.Max(8, targetWidth);
+        var mt = (90 + 130 * Math.Log2(dist / w + 1)) * Math.Exp(NextGaussian(rng) * 0.08);
+        mt = Math.Clamp(mt, 120, 900);
+        var steps = Math.Max(8, (int)(mt / 12));   // ~80 Hz
+        // Bezier ke do control point: rekha ke lamb disha me halka jhukaav.
+        double nx = -dy / dist, ny = dx / dist;
+        var bow = (rng.NextDouble() * 0.24 - 0.12) * dist;
+        var c1 = (X: from.X + dx * 0.3 + nx * bow, Y: from.Y + dy * 0.3 + ny * bow);
+        var c2 = (X: from.X + dx * 0.7 + nx * bow * 0.6, Y: from.Y + dy * 0.7 + ny * bow * 0.6);
+        // Lambi doori par kabhi-kabhi zara aage nikalna.
+        var overshoot = dist > 250 && rng.NextDouble() < 0.35;
+        var end = overshoot
+            ? (X: to.X + dx / dist * rng.Next(6, 14), Y: to.Y + dy / dist * rng.Next(6, 14))
+            : (X: (double)to.X, Y: (double)to.Y);
+        var perStep = (int)Math.Round(mt / steps);
+        for (var i = 1; i <= steps; i++)
+        {
+            var t = (double)i / steps;
+            var s = t * t * t * (10 - 15 * t + 6 * t * t); // minimum-jerk
+            var u = 1 - s;
+            var x = u * u * u * from.X + 3 * u * u * s * c1.X + 3 * u * s * s * c2.X + s * s * s * end.X;
+            var y = u * u * u * from.Y + 3 * u * u * s * c1.Y + 3 * u * s * s * c2.Y + s * s * s * end.Y;
+            var tremor = (1 - s) * 0.8;
+            x += NextGaussian(rng) * tremor;
+            y += NextGaussian(rng) * tremor;
+            list.Add((new Point((int)Math.Round(x), (int)Math.Round(y)), perStep));
+        }
+        if (overshoot)
+            for (var i = 1; i <= 5; i++)
+            {
+                var t = i / 5.0;
+                list.Add((new Point((int)Math.Round(end.X + (to.X - end.X) * t),
+                    (int)Math.Round(end.Y + (to.Y - end.Y) * t)), 14));
+            }
+        list.Add((to, rng.Next(40, 90))); // dabane se pehle zara thehrna
+        return list;
+    }
+
+    private static double NextGaussian(Random rng)
+    {
+        var u1 = 1.0 - rng.NextDouble();
+        var u2 = rng.NextDouble();
+        return Math.Sqrt(-2.0 * Math.Log(u1)) * Math.Cos(2 * Math.PI * u2);
+    }
+}

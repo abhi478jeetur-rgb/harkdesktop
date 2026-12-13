@@ -25,13 +25,12 @@ public static class UpdateChecker
                 && latestVersion > current)
             {
                 var jawab = MessageBox.Show(
-                    $"Naya version {tag} aa gaya hai (abhi {Program.Version} hai). Download page kholun?",
+                    $"Naya version {tag} aa gaya hai (abhi {Program.Version} hai). Abhi update karun? (khud download, jaanch aur restart)",
                     "HarkDesktop update", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
                 if (jawab == DialogResult.Yes)
                 {
-                    Process.Start(new ProcessStartInfo(
-                        $"https://github.com/{Repo}/releases/latest")
-                    { UseShellExecute = true });
+                    var rel = await SelfUpdater.LatestAsync();
+                    if (rel != null) await SelfUpdater.InstallAsync(rel, new Progress<string>(_ => { }));
                 }
             }
             else if (manual)

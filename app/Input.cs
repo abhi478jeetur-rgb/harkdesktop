@@ -69,12 +69,19 @@ public static class Input
         },
     };
 
+    [DllImport("user32.dll")] private static extern bool GetCursorPos(out System.Drawing.Point p);
+
+    // Asli click (sirf ijazat ke baad): click ke baad malik ka cursor wapas wahin.
     public static void Click(int x, int y, bool right = false)
     {
+        GetCursorPos(out var before);
         SetCursorPos(x, y);
         Thread.Sleep(30);
-        Send(Mouse(right ? MouseRightDown : MouseLeftDown),
-             Mouse(right ? MouseRightUp : MouseLeftUp));
+        Send(Mouse(right ? MouseRightDown : MouseLeftDown));
+        Thread.Sleep(Random.Shared.Next(55, 110));
+        Send(Mouse(right ? MouseRightUp : MouseLeftUp));
+        Thread.Sleep(40);
+        SetCursorPos(before.X, before.Y);
     }
 
     public static void Wheel(int x, int y, int delta)
