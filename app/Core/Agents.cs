@@ -18,6 +18,7 @@ public static class Agents
         public string Name = "", Goal = "", Doing = "", NotDoing = "", Next = "", Using = "", Target = "";
         public long TargetHandle;
         public string LastCmd = "";
+        public string Route = "";   // direct (Tailscale) / relay — hybrid raasta
         public bool Paused;
         public DateTime Last;
         public int Commands;
@@ -111,6 +112,13 @@ public static class Agents
         Changed?.Invoke();
     }
 
+    public static void SetRoute(string agent, string route)
+    {
+        if (route is not ("direct" or "relay")) return;
+        lock (Gate) BoardOf(Clean(agent)).Route = route;
+        Changed?.Invoke();
+    }
+
     public static State? Get(string agent)
     {
         lock (Gate) return Boards.TryGetValue(Clean(agent), out var b) ? b.Copy() : null;
@@ -173,7 +181,7 @@ public static class Agents
                 ["agent"] = b.Name,
                 ["me"] = me != null && b.Name.Equals(me, StringComparison.OrdinalIgnoreCase),
                 ["goal"] = b.Goal, ["doing"] = b.Doing, ["not_doing"] = b.NotDoing, ["next"] = b.Next,
-                ["window"] = b.Target, ["last_cmd"] = b.LastCmd,
+                ["window"] = b.Target, ["last_cmd"] = b.LastCmd, ["route"] = b.Route,
                 ["paused"] = b.Paused,
                 ["leases"] = new JsonArray(held),
                 ["locks"] = new JsonArray(locked),
