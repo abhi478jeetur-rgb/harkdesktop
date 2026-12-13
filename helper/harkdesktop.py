@@ -49,6 +49,19 @@ Commands:
   tile <pc> <window...> [--keep <title>] [--mode grid|rows|cols]
                                    khidkiyaan barabar sajao; malik ki khidki (keep ya
                                    abhi saamne wali) apni jagah rehti hai
+  lock <pc> [--window <title> | --process <naam> | --handle N] [--minutes N]
+                                   apni window lock karo (default 30 min): dusra agent
+                                   is par likhega to LOCKED_BY_OTHER; kaam shuru se
+                                   pehle window baantne ka yahi raasta hai
+  unlock <pc> [--window <title> | --process <naam> | --handle N] | unlock <pc> --all
+                                   apna lock kholo (sirf malik-agent khol sakta hai)
+  vclick <pc> [--window <title>] @e12 | --text "Save" | <x> <y>
+                                   virtual click: PostMessage se child window par,
+                                   asli cursor/focus kabhi nahi hilta; na chale to
+                                   saaf VIRTUAL_CLICK_FAILED (foreground fallback nahi)
+  vtype <pc> [--window <title>] [--ref @e3] <text...>
+                                   virtual type: editor child par WM_CHAR, focus
+                                   chhine bina; jawab me verified padh kar
   focus <pc> <title...> | focus <pc> --process <naam>
   status <pc>                      PC ki haalat (window, shell toggle, aadi)
   plan <pc> [--goal ..] [--doing ..] [--not-doing ..] [--next ..] [--using ..] [--clear]
@@ -1003,6 +1016,98 @@ def cmd_tile(args):
     print_json(send_command(device, "tile", tile_args))
 
 
+def _lock_target(rest, usage):
+    """lock/unlock ke --window/--process/--handle/--minutes/--all nikalo."""
+    a = {}
+    i = 0
+    while i < len(rest):
+        flag = rest[i]
+        if flag in ("--window", "--process") and i + 1 < len(rest):
+            a[flag[2:]] = rest[i + 1]
+            i += 2
+        elif flag == "--handle" and i + 1 < len(rest):
+            try:
+                a["handle"] = int(rest[i + 1])
+            except ValueError:
+                fail("--handle ke baad ank chahiye (windows suchi se)", 2)
+            i += 2
+        elif flag == "--minutes" and i + 1 < len(rest):
+            try:
+                a["minutes"] = int(rest[i + 1])
+            except ValueError:
+                fail("--minutes ke baad ank chahiye", 2)
+            i += 2
+        elif flag == "--all":
+            a["all"] = True
+            i += 1
+        else:
+            fail(f"anjaan hissa: {flag}  (istemal: {usage})", 2)
+    return a
+
+
+def cmd_lock(args):
+    need(args, 1, "lock <pc> [--window <title> | --process <naam> | --handle N] [--minutes N]")
+    a = _lock_target(args[1:], "lock <pc> [--window <title>] [--minutes N]")
+    a.pop("all", None)
+    print_json(send_command(args[0], "lock", a))
+
+
+def cmd_unlock(args):
+    need(args, 1, "unlock <pc> [--window <title> | --process <naam> | --handle N] | unlock <pc> --all")
+    a = _lock_target(args[1:], "unlock <pc> [--window <title>] | unlock <pc> --all")
+    a.pop("minutes", None)
+    print_json(send_command(args[0], "unlock", a))
+
+
+def cmd_vclick(args):
+    need(args, 2, 'vclick <pc> [--window <title>] @e12 | --text "Save" | <x> <y>')
+    device = args[0]
+    target, rest = extract_target(args[1:])
+    if not rest:
+        fail("vclick ke liye @e12, --text, ya x y chahiye", 2)
+    if rest[0] == "--text":
+        need(rest, 2, 'vclick <pc> --text "Save"')
+        print_json(send_command(device, "vclick", {**target, "text": " ".join(rest[1:])}))
+        return
+    if rest[0] == "--right":
+        target["right"] = True
+        rest = rest[1:]
+        if not rest:
+            fail("vclick --right ke baad @e12 ya x y chahiye", 2)
+    if rest[0].startswith("@") or (rest[0].startswith("e") and rest[0][1:].isdigit()):
+        ref = rest[0] if rest[0].startswith("@") else "@" + rest[0]
+        print_json(send_command(device, "vclick", {**target, "ref": ref}))
+        return
+    need(rest, 2, "vclick <pc> <x> <y>")
+    try:
+        x, y = int(rest[0]), int(rest[1])
+    except ValueError:
+        fail("vclick ke liye @e12 jaisa ref, --text, ya x y ank chahiye", 2)
+    print_json(send_command(device, "vclick", {**target, "x": x, "y": y}))
+
+
+def cmd_vtype(args):
+    need(args, 2, "vtype <pc> [--window <title>] [--ref @e3] <text...>")
+    device = args[0]
+    target, rest = extract_target(list(args[1:]))
+    vtype_args = dict(target)
+    while rest:
+        if rest[0] == "--ref":
+            need(rest, 2, "vtype <pc> --ref @e3 <text...>")
+            ref = rest[1]
+            vtype_args["ref"] = ref if ref.startswith("@") else "@" + ref
+            rest = rest[2:]
+        elif rest[0] == "--":
+            rest = rest[1:]
+            break
+        else:
+            break
+    if not rest:
+        fail("vtype ke liye text chahiye", 2)
+    vtype_args["text"] = " ".join(rest)
+    print_json(send_command(device, "vtype", vtype_args))
+
+
 def cmd_ask(args):
     need(args, 2, 'ask <pc> "<sawaal>"')
     print_json(send_command(args[0], "ask", {"question": " ".join(args[1:])}, timeout_ms=60000))
@@ -1184,6 +1289,10 @@ COMMANDS = {
     "map": cmd_map,
     "board": cmd_board,
     "tile": cmd_tile,
+    "lock": cmd_lock,
+    "unlock": cmd_unlock,
+    "vclick": cmd_vclick,
+    "vtype": cmd_vtype,
     "outcome": cmd_outcome,
     "put": cmd_put,
     "get": cmd_get,
