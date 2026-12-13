@@ -25,23 +25,42 @@ public static class DirectServer
     public static void Start(Config cfg, ICommandExecutor handler)
     {
         if (cfg.DirectPort <= 0 || string.IsNullOrEmpty(cfg.DirectToken)) return;
-        if (!IPAddress.TryParse(cfg.DirectBind, out var bind))
+        // v0.6.5: bind pata na mile (Tailscale band ho to uska IP PC par
+        // hota hi nahi — physical parakh me yahi hua) to 0.0.0.0 par gir
+        // jao, taaki Tailscale wapas aate hi raasta bina restart chale.
+        // Token jaanch barkaraar hai; galat token par 401, kuch nahi chalta.
+        TcpListener? listener = null;
+        var bound = "";
+        if (IPAddress.TryParse(cfg.DirectBind, out var bind))
         {
-            Log.Write($"direct raasta nahi khula: DirectBind \"{cfg.DirectBind}\" pata nahi hai (relay chal raha hai)");
-            return;
+            try
+            {
+                listener = new TcpListener(bind, cfg.DirectPort);
+                listener.Start();
+                bound = cfg.DirectBind;
+            }
+            catch (Exception e)
+            {
+                Log.Write($"direct bind {cfg.DirectBind} nahi khula: {e.Message} — 0.0.0.0 par koshish");
+                listener = null;
+            }
         }
-        TcpListener listener;
-        try
+        else Log.Write($"direct bind \"{cfg.DirectBind}\" pata nahi hai — 0.0.0.0 par koshish");
+        if (listener == null)
         {
-            listener = new TcpListener(bind, cfg.DirectPort);
-            listener.Start();
+            try
+            {
+                listener = new TcpListener(IPAddress.Any, cfg.DirectPort);
+                listener.Start();
+                bound = "0.0.0.0 (fallback)";
+            }
+            catch (Exception e)
+            {
+                Log.Write($"direct raasta nahi khula: {e.Message} (relay chal raha hai)");
+                return;
+            }
         }
-        catch (Exception e)
-        {
-            Log.Write($"direct raasta nahi khula: {e.Message} (relay chal raha hai)");
-            return;
-        }
-        Log.Write($"direct raasta chalu: {cfg.DirectBind}:{cfg.DirectPort} (TcpListener)");
+        Log.Write($"direct raasta chalu: {bound}:{cfg.DirectPort} (TcpListener)");
         _ = Task.Run(async () =>
         {
             while (true)
