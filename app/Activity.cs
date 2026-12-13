@@ -419,7 +419,7 @@ public sealed class ActivityPanel : Form
             }
             using var title = new Font("Segoe UI Semibold", 13f);
             TextRenderer.DrawText(g, "Hark Live", title, new Point(Pad + 26, y - 1), Theme.PanelText);
-            var sub = paused ? "Pause" : working ? "kaam par" : "taiyaar";
+            var sub = paused ? "Pause" : working ? "kaam" : "taiyaar";
             using var small = new Font("Segoe UI", 8.5f);
             var titleW = TextRenderer.MeasureText("Hark Live", title).Width;
             var subLeft = Pad + 26 + titleW;
@@ -805,8 +805,9 @@ public sealed class ActivityPanel : Form
             g.FillPath(grad, path);
         using (var pen = new Pen(Color.FromArgb(90, Color.White))) g.DrawPath(pen, path);
         using var f = new Font("Segoe UI Semibold", 8.5f);
-        TextRenderer.DrawText(g, text, f, r, Theme.OnFill(fill),
-            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+        using var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+        using var tb = new SolidBrush(Theme.OnFill(fill));
+        g.DrawString(text, f, tb, r, sf);
     }
 
     // Task list ki lambai: header (▸/▾ TASK · x/y ho gaye · z bache) +
