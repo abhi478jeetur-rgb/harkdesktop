@@ -9,11 +9,12 @@ namespace HarkDesktop;
 // Kai agent saamne: malik ko har pal pata rahe kaun kahaan hai, aur haath
 // hamesha malik ka.
 //  - AgentBadge: jis khidki par agent kaam kar raha hai, uske upar wale kinare
-//    par chhoti goli "● Naam · Roko" — wahi click = sirf us agent ki Pause,
-//    dobara = Chalao. Kahin aur click se kuch nahi rukta (galti se nahi).
-//  - CursorHint: malik ka cursor us khidki par jaaye jahan agent likh raha hai
-//    to cursor ke paas "Naam yahan kaam kar raha hai — control lena ho to ek
-//    baar click karein". Click (asli, malik ka) = us agent ki Pause.
+//    par chhoti goli "● Naam · kaam" — sirf jaankari, click-through.
+//  - StopButton: khidki ke upar gol sheesha button, dhadakti laal ring.
+//    Rukna SIRF isse hota hai (malik ka faisla): malik kahin aur click
+//    kare ya tab hilaaye to agent ka control/kinara nahi hatta.
+//  - CursorHint: malik ka cursor us khidki par jaaye to cursor ke paas
+//    "Naam yahan kaam kar raha hai — rokna ho to gol Stop button dabayein".
 //  - FullscreenPill: saamne full-screen khidki ho to bhi upar beech me
 //    "Hark: N agent · Sab roko" — panel chhip jaye tab bhi rasta rahe.
 // Sab layered, NOACTIVATE: kabhi focus nahi chheente.
@@ -51,16 +52,15 @@ public sealed class AgentBadge : PillForm
     public string Agent { get; }
     private string _last = "";
 
-    public AgentBadge(string agent) : base(clickThrough: false)
+    public AgentBadge(string agent) : base(clickThrough: true)
     {
         Agent = agent;
-        Cursor = Cursors.Hand;
     }
 
     // Khidki ke upar wale kinare ke beech me (screen ke upar ho to andar).
     public void Place(Rectangle window, bool paused, string doing)
     {
-        var text = paused ? $"{Agent} ruka · Chalao" : $"{Agent} · {Short(doing)} · Roko";
+        var text = paused ? $"{Agent} ruka hai" : $"{Agent} · {Short(doing)}";
         if (text != _last || !Visible)
         {
             _last = text;
@@ -79,10 +79,80 @@ public sealed class AgentBadge : PillForm
 
     private static string Short(string s) => s.Length == 0 ? "kaam kar raha" : s.Length > 34 ? s[..33] + "…" : s;
 
+}
+
+// Gol Stop button: sheesha gola + dhadakti laal ring + ■. Khidki ke andar
+// neeche-daayein kone par. Click = sirf us agent ki Pause/Chalao.
+public sealed class StopButton : LayeredForm
+{
+    private const int Box = 58;
+    private readonly System.Windows.Forms.Timer _ring = new() { Interval = 90 };
+    private double _phase;
+    private bool _paused;
+    public string Agent { get; }
+
+    public StopButton(string agent) : base(clickThrough: false)
+    {
+        Agent = agent;
+        Cursor = Cursors.Hand;
+        Size = new Size(Box, Box);
+        _ring.Tick += (_, _) => { _phase += 0.45; if (Visible) Draw(); };
+    }
+
+    public void Place(Rectangle window, bool paused)
+    {
+        _paused = paused;
+        var p = new Point(window.Right - Box - 10, window.Bottom - Box - 10);
+        if (Location != p) Location = p;
+        if (!Visible) ShowNoActivate();
+        if (!_ring.Enabled) _ring.Start();
+        Draw();
+        ShowNoActivate();
+    }
+
+    public void HideButton() { _ring.Stop(); if (Visible) Hide(); }
+
+    private void Draw()
+    {
+        using var bmp = new Bitmap(Box, Box, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+        using (var g = Graphics.FromImage(bmp))
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(Color.Transparent);
+            var c = Box / 2f;
+            // Dhadakti ring: bahar failti, ghulti hui (sirf button ke aas-paas).
+            var t = (float)((Math.Sin(_phase) + 1) / 2);
+            var ringR = 20 + t * 7;
+            using (var ring = new Pen(Color.FromArgb((int)(170 * (1 - t) + 40), 0xFF, 0x45, 0x3A), 2.4f))
+                g.DrawEllipse(ring, c - ringR, c - ringR, ringR * 2, ringR * 2);
+            // Sheesha gola.
+            var body = new RectangleF(c - 21, c - 21, 42, 42);
+            using (var fill = new SolidBrush(Color.FromArgb(215, 0x1C, 0x1C, 0x1E)))
+                g.FillEllipse(fill, body);
+            using (var edge = new Pen(Color.FromArgb(255, 0xFF, 0x45, 0x3A), 2f))
+                g.DrawEllipse(edge, body);
+            // ■ rukna / ▶ chalana
+            using var ink = new SolidBrush(Color.FromArgb(255, 0xFF, 0x45, 0x3A));
+            if (_paused)
+            {
+                var tri = new[] { new PointF(c - 6, c - 9), new PointF(c - 6, c + 9), new PointF(c + 10, c) };
+                g.FillPolygon(ink, tri);
+            }
+            else g.FillRectangle(ink, c - 7, c - 7, 14, 14);
+        }
+        Render(bmp);
+    }
+
     protected override void OnMouseUp(MouseEventArgs e)
     {
         base.OnMouseUp(e);
         if (e.Button == MouseButtons.Left) Agents.TogglePaused(Agent);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) _ring.Dispose();
+        base.Dispose(disposing);
     }
 }
 
@@ -97,14 +167,14 @@ public sealed class CursorHint : PillForm
         {
             _agent = agent;
             if (!Visible) ShowNoActivate();
-            DrawPill($"{agent} yahan kaam kar raha hai — control lena ho to ek baar click karein",
+            DrawPill($"{agent} yahan kaam kar raha hai — rokna ho to gol Stop button dabayein",
                 Theme.AgentColor(agent), Color.FromArgb(240, Theme.Bg), Theme.Text, 8f);
         }
         var p = new Point(cursor.X + 18, cursor.Y + 20);
         if (Math.Abs(p.X - Left) + Math.Abs(p.Y - Top) > 2)
         {
             Location = p;
-            DrawPill($"{agent} yahan kaam kar raha hai — control lena ho to ek baar click karein",
+            DrawPill($"{agent} yahan kaam kar raha hai — rokna ho to gol Stop button dabayein",
                 Theme.AgentColor(agent), Color.FromArgb(240, Theme.Bg), Theme.Text, 8f);
         }
     }
@@ -139,8 +209,9 @@ public sealed class FullscreenPill : PillForm
     }
 }
 
-// Malik ka asli click (inject nahi kiya) us khidki par jahan kisi agent ki
-// lease/lock hai = us agent ki turant Pause. Agent ke apne click (SendInput
+// Malik ka asli click agent ko NAHI rokta (malik ka faisla: rukna sirf gol
+// Stop button se). Ye hook sirf malik ke asli input ka samay likhta hai.
+// Agent ke apne click (SendInput
 // = injected, PostMessage = hook tak aata hi nahi) ko nahi ginta.
 // Saath me malik ke asli input (mouse dabana/ghumaana-chhod, keyboard) ka
 // samay OwnerActivity me likhta hai — foreground guard isi se jaanta hai ki
@@ -164,7 +235,7 @@ public sealed class TakeoverHook : IDisposable
 
     public TakeoverHook(Action<string> onPaused)
     {
-        _paused = onPaused;
+        _paused = onPaused; _ = _paused; // ab click-pause nahi; callback bhavishya ke liye
         _mouseProc = MouseCallback;
         _keyProc = KeyCallback;
         try { _hook = SetWindowsHookEx(14, _mouseProc, GetModuleHandle(null), 0); } catch { _hook = IntPtr.Zero; }
@@ -188,16 +259,7 @@ public sealed class TakeoverHook : IDisposable
                 if (!injected && !CommandHandler.IsOwnWindow(top))
                 {
                     OwnerActivity.Note();
-                    if (msg is 0x0201 or 0x0204)
-                    {
-                        var agent = Takeover.AgentToPause(false, (long)top,
-                            h => WindowLeases.Holder(h) ?? WindowLocks.Holder(h));
-                        if (agent != null && !Agents.IsPaused(agent))
-                        {
-                            Agents.SetPaused(agent, true);
-                            _paused(agent);
-                        }
-                    }
+                    // Click/tab hilane se agent nahi rukta, kinara nahi hatta.
                 }
             }
         }
