@@ -13,6 +13,9 @@ public sealed class RelayClient
     private readonly Action<string> _onState; // tray haalat: pending/paired/offline/paused...
     private ClientWebSocket? _socket;
     private CancellationTokenSource _cts = new();
+    // Ek samay ek hi send: ping aur jawab takrayein to WebSocket
+    // "dusra send chal raha hai" bolkar jawab gira deta tha.
+    private readonly SemaphoreSlim _sendGate = new(1, 1);
     private string? _pairCode;
 
     public RelayClient(Config cfg, CommandHandler handler, Action<string> onState)
@@ -132,10 +135,36 @@ public sealed class RelayClient
         catch { /* judav toota, mukhya loop sambhalega */ }
     }
 
-    private static async Task Send(ClientWebSocket socket, JsonObject obj, CancellationToken token)
+    private async Task Send(ClientWebSocket socket, JsonObject obj, CancellationToken token)
     {
         var bytes = Encoding.UTF8.GetBytes(obj.ToJsonString());
-        await socket.SendAsync(bytes, WebSocketMessageType.Text, true, token);
+        await _sendGate.WaitAsync(token);
+        try
+        {
+            await socket.SendAsync(bytes, WebSocketMessageType.Text, true, token);
+        }
+        finally { _sendGate.Release(); }
+    }
+
+    // Command ka jawab pakka bhejo: ek baar atke to do baar aur koshish,
+    // jab tak socket zinda hai. Jawab girna sabse buri khamoshi hai.
+    private async Task SendReply(ClientWebSocket socket, JsonObject reply, CancellationToken token)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                await Send(socket, reply, token);
+                return;
+            }
+            catch (Exception e) when (attempt < 3
+                && socket.State == WebSocketState.Open
+                && !token.IsCancellationRequested)
+            {
+                Log.Write($"jawab bhejna atka (koshish {attempt}): {e.Message}");
+                await Task.Delay(300 * attempt, token);
+            }
+        }
     }
 
     private async Task HandleMessage(ClientWebSocket socket, string text, CancellationToken token)
@@ -203,6 +232,6 @@ public sealed class RelayClient
             Log.Write($"command fail ({cmd}): {e}");
             reply = new JsonObject { ["id"] = id, ["ok"] = false, ["error"] = e.Message };
         }
-        await Send(socket, reply, token);
+        await SendReply(socket, reply, token);
     }
 }

@@ -35,6 +35,13 @@ public sealed class ScreenReader : IDisposable
         var handle = Native.GetForegroundWindow();
         if (handle == IntPtr.Zero)
             throw new CommandError("no_window", "saamne koi window nahi hai");
+        return CaptureWindow(handle);
+    }
+
+    // Kisi bhi window ka dhacha — saamne laye bina (background kaam).
+    // Padhna focus/cursor kabhi nahi chheenta.
+    public Snapshot CaptureWindow(IntPtr handle)
+    {
         var title = Native.WindowTitle(handle);
         var (pid, process) = Native.WindowProcess(handle);
         if (Guard.IsUac(process))

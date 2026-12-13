@@ -1,21 +1,27 @@
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Runtime.InteropServices;
 using Microsoft.Win32;
 
 namespace HarkDesktop;
 
 // Tray app: haalat hamesha dikhe, Pause ek click par, jodi-code saamne.
-// Control chalu (command chal raha) ho to icon hara, Pause par laal,
-// offline par bhoora. Chhupa kuch nahi.
+// Agent kaam kare to screen kinaare neela glow + floating button chamke;
+// Pause par laal, offline par bhoora. Chhupa kuch nahi.
 public sealed class TrayApp : ApplicationContext
 {
     private readonly Config _cfg;
     private readonly NotifyIcon _icon;
     private readonly MainForm _form;
+    private readonly GlowForm _glow = new();
+    private readonly MarkerPool _markers = new();
+    private readonly FloatingButton _floating;
     private RelayClient _relay = null!;
     private volatile bool _paused;
     private string _state = "offline";
     private readonly SynchronizationContext _ui;
+    private int _activeCount;                 // chal rahe command (batch samet)
+    private System.Windows.Forms.Timer? _tailTimer; // kaam khatm ke 1.5s baad glow band
 
     public TrayApp(Config cfg)
     {
@@ -24,32 +30,58 @@ public sealed class TrayApp : ApplicationContext
         _form = new MainForm(cfg, this);
         _icon = new NotifyIcon
         {
-            Icon = MakeIcon(Color.Gray),
+            Icon = MakeIcon(Theme.Offline),
             Visible = true,
             Text = "HarkDesktop",
             ContextMenuStrip = BuildMenu(),
         };
         _icon.DoubleClick += (_, _) => ShowForm();
 
-        var handler = new CommandHandler(cfg, () => _paused, OnActivity);
+        _floating = new FloatingButton(
+            onClick: TogglePause,
+            onMoved: pos => { _cfg.FloatX = pos.X; _cfg.FloatY = pos.Y; _cfg.Save(); },
+            menu: BuildFloatingMenu());
+
+        var handler = new CommandHandler(cfg, () => _paused, OnActivity,
+            onCommandStart: OnCommandStart,
+            onCommandEnd: OnCommandEnd,
+            onMarker: (x, y, typing) => _ui.Post(_ => _markers.Show(x, y, typing), null));
         _relay = new RelayClient(cfg, handler, OnState);
         _relay.Start();
         ApplyAutoStart();
+        RefreshVisuals();
+        if (_cfg.FloatVisible) _floating.ShowAt(FloatHome());
         if (!cfg.Paired) ShowForm();
     }
 
     public bool Paused => _paused;
     public string State => _state;
     public string? PairCode => _relay.PairCode;
+    public bool Working => _activeCount > 0;
+
+    private Point FloatHome()
+    {
+        if (_cfg.FloatX >= 0 && _cfg.FloatY >= 0)
+            return new Point(_cfg.FloatX, _cfg.FloatY);
+        var area = Screen.PrimaryScreen!.WorkingArea;
+        return new Point(area.Right - 84, area.Bottom - 84);
+    }
 
     private ContextMenuStrip BuildMenu()
     {
-        var menu = new ContextMenuStrip();
+        var menu = new ContextMenuStrip { Renderer = Theme.MenuRenderer };
         menu.Items.Add("HarkDesktop kholo", null, (_, _) => ShowForm());
         menu.Items.Add(new ToolStripSeparator());
         var pauseItem = new ToolStripMenuItem("Pause karo (Ctrl+Alt+P)");
         pauseItem.Click += (_, _) => TogglePause();
         menu.Items.Add(pauseItem);
+        var floatItem = new ToolStripMenuItem("Floating button dikhao")
+        {
+            Checked = _cfg.FloatVisible,
+            CheckOnClick = true,
+        };
+        floatItem.Click += (_, _) => SetFloatingVisible(floatItem.Checked);
+        menu.Items.Add(floatItem);
         var shellItem = new ToolStripMenuItem("PowerShell ijazat")
         {
             Checked = _cfg.AllowShell,
@@ -100,78 +132,135 @@ public sealed class TrayApp : ApplicationContext
             }
         });
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("Band karo", null, (_, _) =>
-        {
-            _icon.Visible = false;
-            Application.Exit();
-        });
+        menu.Items.Add("Band karo", null, (_, _) => ExitApp());
         menu.Opening += (_, _) =>
+        {
             pauseItem.Text = _paused ? "Resume karo (Ctrl+Alt+P)" : "Pause karo (Ctrl+Alt+P)";
+            floatItem.Checked = _cfg.FloatVisible;
+            shellItem.Checked = _cfg.AllowShell;
+        };
         return menu;
+    }
+
+    // Floating button ka right-click menu: Pause, khidki, update, band.
+    private ContextMenuStrip BuildFloatingMenu()
+    {
+        var menu = new ContextMenuStrip { Renderer = Theme.MenuRenderer };
+        var pauseItem = new ToolStripMenuItem("Pause karo");
+        pauseItem.Click += (_, _) => TogglePause();
+        menu.Items.Add(pauseItem);
+        menu.Items.Add("HarkDesktop khidki kholo", null, (_, _) => ShowForm());
+        menu.Items.Add("Update check karo", null, async (_, _) =>
+            await UpdateChecker.CheckAsync(manual: true));
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("Floating button chhupao", null, (_, _) => SetFloatingVisible(false));
+        menu.Items.Add("Band karo", null, (_, _) => ExitApp());
+        menu.Opening += (_, _) =>
+            pauseItem.Text = _paused ? "Resume karo" : "Pause karo";
+        return menu;
+    }
+
+    private void SetFloatingVisible(bool visible)
+    {
+        _cfg.FloatVisible = visible;
+        _cfg.Save();
+        if (visible) _floating.ShowAt(FloatHome());
+        else _floating.Hide();
+    }
+
+    private void ExitApp()
+    {
+        _icon.Visible = false;
+        Application.Exit();
     }
 
     public void TogglePause()
     {
         _paused = !_paused;
         Log.Write(_paused ? "Pause CHALU" : "Pause band (Resume)");
-        RefreshIcon();
-        _form.RefreshState();
+        RefreshVisuals();
     }
 
     private void OnState(string state)
     {
         _state = state;
+        _ui.Post(_ => RefreshVisuals(), null);
+    }
+
+    private void OnActivity(string what) =>
+        _ui.Post(_ => _form.NoteActivity(what), null);
+
+    private void OnCommandStart(string cmd)
+    {
+        Interlocked.Increment(ref _activeCount);
         _ui.Post(_ =>
         {
-            RefreshIcon();
-            _form.RefreshState();
+            _tailTimer?.Stop();
+            _glow.ShowGlow();
+            RefreshVisuals();
         }, null);
     }
 
-    private DateTime _activityUntil = DateTime.MinValue;
-
-    private void OnActivity(string what)
+    private void OnCommandEnd(string cmd)
     {
-        _activityUntil = DateTime.UtcNow.AddSeconds(3);
+        if (Interlocked.Decrement(ref _activeCount) > 0) return;
         _ui.Post(_ =>
         {
-            RefreshIcon();
-            _form.NoteActivity(what);
-            var timer = new System.Windows.Forms.Timer { Interval = 3200 };
-            timer.Tick += (_, _) => { timer.Stop(); timer.Dispose(); RefreshIcon(); };
-            timer.Start();
+            // Glow turant nahi bujhta: 1.5 second ruk kar, taaki
+            // lagataar commandon ke beech jhapki na mare.
+            _tailTimer?.Stop();
+            _tailTimer?.Dispose();
+            _tailTimer = new System.Windows.Forms.Timer { Interval = 1500 };
+            _tailTimer.Tick += (_, _) =>
+            {
+                _tailTimer?.Stop();
+                if (_activeCount == 0)
+                {
+                    _glow.HideGlow();
+                    RefreshVisuals();
+                }
+            };
+            _tailTimer.Start();
+            RefreshVisuals();
         }, null);
     }
 
-    private void RefreshIcon()
+    private void RefreshVisuals()
     {
-        var active = DateTime.UtcNow < _activityUntil;
-        var color = _paused ? Color.Red
-            : active ? Color.LimeGreen
-            : _state == "paired" ? Color.DodgerBlue
-            : _state == "pending" ? Color.Orange
-            : Color.Gray;
+        var working = Working;
+        var color = Theme.StateColor(_state, _paused, working);
         var old = _icon.Icon;
         _icon.Icon = MakeIcon(color);
         old?.Dispose();
         _icon.Text = _paused ? "HarkDesktop — Pause chalu"
-            : active ? "HarkDesktop — agent kaam kar raha hai"
+            : working ? "HarkDesktop — agent kaam kar raha hai"
             : _state == "paired" ? "HarkDesktop — juda hua"
             : _state == "pending" ? "HarkDesktop — jodi-code ka intezaar"
             : "HarkDesktop — offline";
+        _floating.SetState(_state, _paused, working,
+            _paused ? "HarkDesktop — Pause chalu (click = Resume)"
+            : working ? "HarkDesktop — agent kaam kar raha hai (click = Pause)"
+            : _state == "paired" ? "HarkDesktop — juda hua (click = Pause)"
+            : _state == "pending" ? "HarkDesktop — jodi-code ka intezaar"
+            : "HarkDesktop — offline");
+        _form.RefreshState();
     }
 
-    private static Icon MakeIcon(Color color)
+    internal static Icon MakeIcon(Color color)
     {
         using var bitmap = new Bitmap(32, 32);
         using (var g = Graphics.FromImage(bitmap))
         {
-            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
             g.Clear(Color.Transparent);
-            using var brush = new SolidBrush(color);
-            g.FillEllipse(brush, 2, 2, 28, 28);
-            using var font = new Font("Segoe UI", 16, FontStyle.Bold);
-            g.DrawString("H", font, Brushes.White, 7, 4);
+            using var brush = new SolidBrush(Theme.Bg);
+            g.FillEllipse(brush, 1, 1, 30, 30);
+            using var pen = new Pen(color, 2.5f);
+            g.DrawEllipse(pen, 2, 2, 28, 28);
+            using var font = new Font("Segoe UI", 15, FontStyle.Bold);
+            TextRenderer.DrawText(g, "H", font, new Rectangle(0, 0, 32, 32),
+                Theme.Text,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
         }
         return Icon.FromHandle(bitmap.GetHicon());
     }
@@ -200,18 +289,23 @@ public sealed class TrayApp : ApplicationContext
     }
 }
 
-// Mukhya khidki: jodi-code, haalat, Pause, PowerShell toggle, record.
+// Mukhya khidki: haalat, jodi-code + Copy, Pause, PowerShell toggle, record.
+// Theme: gehra kaala canvas, ek neela accent, gol kone wale card.
 public sealed class MainForm : Form
 {
     private readonly Config _cfg;
     private readonly TrayApp _tray;
+    private readonly Label _statusDot = new();
     private readonly Label _status = new();
     private readonly Label _code = new();
+    private readonly RoundedButton _copyButton = new();
     private readonly Label _activity = new();
-    private readonly Button _pauseButton = new();
+    private readonly RoundedButton _pauseButton = new();
     private readonly CheckBox _shellBox = new();
     private readonly TextBox _nameBox = new();
     private readonly TextBox _relayBox = new();
+    private readonly System.Windows.Forms.Timer _skeleton = new() { Interval = 550 };
+    private int _dots;
 
     [DllImport("user32.dll")] private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint mod, uint vk);
     [DllImport("user32.dll")] private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
@@ -221,31 +315,117 @@ public sealed class MainForm : Form
         _cfg = cfg;
         _tray = tray;
         Text = "HarkDesktop";
-        Width = 460;
-        Height = 520;
+        Width = 472;
+        Height = 644;
         StartPosition = FormStartPosition.CenterScreen;
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false;
+        BackColor = Theme.Bg;
+        ForeColor = Theme.Text;
+        Font = Theme.Body;
+        Icon = TrayApp.MakeIcon(Theme.Accent);
+
+        const int pad = 20;
+        const int width = 412; // 472 - pad*2 - border hisaab
 
         var title = new Label
         {
-            Text = "HarkDesktop — apna PC apne AI agent se jodo",
-            Font = new Font("Segoe UI", 13, FontStyle.Bold),
-            AutoSize = true, Left = 16, Top = 14,
+            Text = "HarkDesktop",
+            Font = Theme.Title, ForeColor = Theme.Text,
+            AutoSize = true, Left = pad, Top = 16, BackColor = Theme.Bg,
         };
-        _status.Left = 16; _status.Top = 48; _status.Width = 420;
-        _status.Font = new Font("Segoe UI", 11);
-        _code.Left = 16; _code.Top = 78; _code.Width = 420; _code.Height = 60;
-        _code.Font = new Font("Consolas", 36, FontStyle.Bold);
-        _code.TextAlign = ContentAlignment.MiddleCenter;
+        var version = new Label
+        {
+            Text = "v" + Program.Version,
+            Font = Theme.Small, ForeColor = Theme.Muted,
+            AutoSize = true, Left = pad + width - 44, Top = 24, BackColor = Theme.Bg,
+        };
+        var subtitle = new Label
+        {
+            Text = "Apna PC apne AI agent se jodo",
+            Font = Theme.Subtitle, ForeColor = Theme.Muted,
+            AutoSize = true, Left = pad, Top = 48, BackColor = Theme.Bg,
+        };
+        var guideButton = new RoundedButton
+        {
+            Text = "Setup guide",
+            Left = pad + width - 112, Top = 42, Width = 112, Height = 30,
+            Fill = Theme.Surface, FillHover = Theme.Surface2,
+            Outline = Theme.Border, TextColor = Theme.AccentBright,
+            Font = Theme.Small,
+        };
+        guideButton.Click += (_, _) => new SetupGuideForm().ShowDialog(this);
 
-        var nameLabel = new Label { Text = "PC ka naam:", Left = 16, Top = 150, AutoSize = true };
-        _nameBox.Left = 16; _nameBox.Top = 172; _nameBox.Width = 200;
+        // Haalat card
+        var statusCard = new CardPanel { Left = pad, Top = 78, Width = width, Height = 52 };
+        _statusDot.Left = 16; _statusDot.Top = 19; _statusDot.Width = 14; _statusDot.Height = 14;
+        _statusDot.BackColor = Theme.Surface;
+        _statusDot.Paint += (_, e) =>
+        {
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            using var brush = new SolidBrush(
+                Theme.StateColor(_tray.State, _tray.Paused, _tray.Working));
+            e.Graphics.FillEllipse(brush, 1, 1, 12, 12);
+        };
+        _status.Left = 40; _status.Top = 14; _status.Width = width - 52; _status.Height = 24;
+        _status.Font = Theme.BodyBold; _status.ForeColor = Theme.Text;
+        _status.BackColor = Theme.Surface;
+        statusCard.Controls.AddRange(new Control[] { _statusDot, _status });
+
+        // Jodi-code card
+        var codeCard = new CardPanel { Left = pad, Top = 142, Width = width, Height = 104 };
+        var codeLabel = new Label
+        {
+            Text = "J O D I - C O D E",
+            Font = Theme.Tiny, ForeColor = Theme.Muted,
+            AutoSize = true, Left = 16, Top = 12, BackColor = Theme.Surface,
+        };
+        _code.Left = 16; _code.Top = 32; _code.Width = 262; _code.Height = 58;
+        _code.Font = Theme.Code; _code.ForeColor = Theme.Text;
+        _code.BackColor = Theme.Surface;
+        _code.TextAlign = ContentAlignment.MiddleLeft;
+        _copyButton.Text = "Copy karo";
+        _copyButton.Left = width - 118; _copyButton.Top = 40;
+        _copyButton.Width = 102; _copyButton.Height = 40;
+        _copyButton.BackColor = Theme.Surface;
+        _copyButton.Click += (_, _) =>
+        {
+            var code = _tray.PairCode;
+            if (string.IsNullOrEmpty(code)) return;
+            try
+            {
+                Clipboard.SetText(code);
+                _copyButton.Text = "Copy ho gaya";
+                var reset = new System.Windows.Forms.Timer { Interval = 1600 };
+                reset.Tick += (_, _) =>
+                {
+                    reset.Stop(); reset.Dispose();
+                    _copyButton.Text = "Copy karo";
+                };
+                reset.Start();
+            }
+            catch { /* clipboard kabhi kabhi band milta hai */ }
+        };
+        codeCard.Controls.AddRange(new Control[] { codeLabel, _code, _copyButton });
+
+        // Naam / relay card
+        var setupCard = new CardPanel { Left = pad, Top = 258, Width = width, Height = 118 };
+        var nameLabel = FieldLabel("PC ka naam", 16, 12);
+        _nameBox.Left = 16; _nameBox.Top = 36; _nameBox.Width = 182;
+        StyleTextBox(_nameBox);
         _nameBox.Text = cfg.Name;
-        var relayLabel = new Label { Text = "Relay ka pata:", Left = 230, Top = 150, AutoSize = true };
-        _relayBox.Left = 230; _relayBox.Top = 172; _relayBox.Width = 200;
+        var relayLabel = FieldLabel("Relay ka pata", 214, 12);
+        _relayBox.Left = 214; _relayBox.Top = 36; _relayBox.Width = 182;
+        StyleTextBox(_relayBox);
         _relayBox.Text = cfg.Relay;
-        var saveButton = new Button { Text = "Naam/relay save karo", Left = 16, Top = 202, Width = 180 };
+        var saveButton = new RoundedButton
+        {
+            Text = "Naam / relay save karo",
+            Left = 16, Top = 72, Width = 200, Height = 34,
+            Fill = Theme.Surface2, FillHover = Theme.Border,
+            Outline = Theme.Border, BackColor = Theme.Surface,
+            Font = Theme.Body,
+        };
         saveButton.Click += (_, _) =>
         {
             _cfg.Name = _nameBox.Text.Trim().Length > 0 ? _nameBox.Text.Trim() : _cfg.Name;
@@ -254,13 +434,21 @@ public sealed class MainForm : Form
             MessageBox.Show("Save ho gaya. Relay badla ho to app band karke dobara kholo.",
                 "HarkDesktop");
         };
+        setupCard.Controls.AddRange(new Control[]
+            { nameLabel, _nameBox, relayLabel, _relayBox, saveButton });
 
-        _pauseButton.Left = 16; _pauseButton.Top = 244; _pauseButton.Width = 200;
-        _pauseButton.Height = 36;
+        // Pause — sabse bada button, haalat ke hisaab se rang.
+        _pauseButton.Left = pad; _pauseButton.Top = 388;
+        _pauseButton.Width = width; _pauseButton.Height = 46;
+        _pauseButton.Font = new Font("Segoe UI", 11, FontStyle.Bold);
         _pauseButton.Click += (_, _) => _tray.TogglePause();
 
-        _shellBox.Text = "PowerShell/cmd ijazat (default band — ijazat matlab poora control)";
-        _shellBox.Left = 16; _shellBox.Top = 292; _shellBox.Width = 420;
+        // Shell toggle card
+        var shellCard = new CardPanel { Left = pad, Top = 446, Width = width, Height = 64 };
+        _shellBox.Text = "PowerShell / cmd ijazat";
+        _shellBox.Left = 16; _shellBox.Top = 10; _shellBox.Width = width - 32;
+        _shellBox.Font = Theme.BodyBold; _shellBox.ForeColor = Theme.Text;
+        _shellBox.BackColor = Theme.Surface;
         _shellBox.Checked = cfg.AllowShell;
         _shellBox.CheckedChanged += (_, _) =>
         {
@@ -268,23 +456,45 @@ public sealed class MainForm : Form
             _cfg.Save();
             Log.Write($"PowerShell ijazat: {(_cfg.AllowShell ? "CHALU" : "BAND")}");
         };
+        var shellNote = new Label
+        {
+            Text = "Default band. Ijazat matlab agent ko poora control — kaam ho to band kar do.",
+            Font = Theme.Small, ForeColor = Theme.Muted,
+            Left = 16, Top = 36, Width = width - 32, Height = 20,
+            BackColor = Theme.Surface,
+        };
+        shellCard.Controls.AddRange(new Control[] { _shellBox, shellNote });
 
-        _activity.Left = 16; _activity.Top = 326; _activity.Width = 420; _activity.Height = 60;
+        _activity.Left = pad; _activity.Top = 522; _activity.Width = width; _activity.Height = 22;
+        _activity.Font = Theme.Small; _activity.ForeColor = Theme.Muted;
+        _activity.BackColor = Theme.Bg;
         _activity.Text = "Aakhri kaam: —";
+        _activity.AutoEllipsis = true;
 
         var note = new Label
         {
-            Text = "Suraksha: banking/password-manager par haath band hai. " +
-                   "Password main kabhi type nahi karunga. Lock screen/UAC par kaam nahi hoga. " +
-                   "Pause: tray menu ya Ctrl+Alt+P. Har command ka record log me rehta hai.",
-            Left = 16, Top = 396, Width = 420, Height = 70,
+            Text = "Banking / password-manager par haath band hai. Password main kabhi type " +
+                   "nahi karunga. Pause: floating button, tray menu ya Ctrl+Alt+P. " +
+                   "Har command ka record log me rehta hai.",
+            Font = Theme.Tiny, ForeColor = Theme.Muted,
+            Left = pad, Top = 546, Width = width, Height = 40,
+            BackColor = Theme.Bg,
         };
 
         Controls.AddRange(new Control[]
         {
-            title, _status, _code, nameLabel, _nameBox, relayLabel, _relayBox,
-            saveButton, _pauseButton, _shellBox, _activity, note,
+            title, version, subtitle, guideButton, statusCard, codeCard, setupCard,
+            _pauseButton, shellCard, _activity, note,
         });
+
+        // Judav ke intezaar me halka skeleton: bindu badhte-ghatte hain.
+        // Sirf tab chalta hai jab khidki dikh rahi ho aur jodi pakki na ho.
+        _skeleton.Tick += (_, _) =>
+        {
+            _dots = (_dots + 1) % 4;
+            RefreshState();
+        };
+        VisibleChanged += (_, _) => UpdateSkeleton();
 
         // Band karne par tray me chhupo, app chalta rahe.
         FormClosing += (_, e) =>
@@ -295,6 +505,27 @@ public sealed class MainForm : Form
                 Hide();
             }
         };
+    }
+
+    private static Label FieldLabel(string text, int left, int top) => new()
+    {
+        Text = text, Font = Theme.Small, ForeColor = Theme.Muted,
+        AutoSize = true, Left = left, Top = top, BackColor = Theme.Surface,
+    };
+
+    private static void StyleTextBox(TextBox box)
+    {
+        box.BackColor = Theme.Surface2;
+        box.ForeColor = Theme.Text;
+        box.BorderStyle = BorderStyle.FixedSingle;
+        box.Font = Theme.Body;
+    }
+
+    private void UpdateSkeleton()
+    {
+        var waiting = Visible && !_tray.Paused && _tray.State != "paired";
+        if (waiting && !_skeleton.Enabled) _skeleton.Start();
+        if (!waiting && _skeleton.Enabled) _skeleton.Stop();
     }
 
     protected override void OnHandleCreated(EventArgs e)
@@ -318,23 +549,111 @@ public sealed class MainForm : Form
     public void RefreshState()
     {
         if (InvokeRequired) { BeginInvoke(RefreshState); return; }
-        _status.Text = _tray.Paused ? "Haalat: PAUSE chalu — agent ka haath band hai"
+        var dots = new string('.', _dots);
+        _status.Text = _tray.Paused ? "Pause chalu — agent ka haath band hai"
+            : _tray.Working ? "Agent kaam kar raha hai"
             : _tray.State switch
             {
-                "paired" => $"Haalat: juda hua ({_cfg.Name})",
-                "pending" => "Haalat: jodi-code agent ko batao, claim ka intezaar hai",
-                _ => "Haalat: offline — relay tak nahi pahunche",
+                "paired" => $"Juda hua — {_cfg.Name}",
+                "pending" => $"Jodi-code agent ko batao{dots}",
+                _ => $"Relay se jud raha hai{dots}",
             };
-        _code.Text = _tray.State == "pending" && _tray.PairCode != null
-            ? _tray.PairCode
-            : "";
+        _statusDot.Invalidate();
+        var showCode = _tray.State == "pending" && _tray.PairCode != null;
+        _code.Text = showCode ? _tray.PairCode! : "------";
+        _code.ForeColor = showCode ? Theme.Text : Theme.Offline;
+        _copyButton.Enabled = showCode;
         _pauseButton.Text = _tray.Paused ? "Resume karo" : "Pause karo";
+        _pauseButton.Fill = _tray.Paused ? Theme.Success : Theme.Accent;
+        _pauseButton.FillHover = _tray.Paused
+            ? ControlPaint.Light(Theme.Success, 0.15f) : Theme.AccentBright;
+        _pauseButton.Invalidate();
         _shellBox.Checked = _cfg.AllowShell;
+        UpdateSkeleton();
     }
 
     public void NoteActivity(string what)
     {
         if (InvokeRequired) { BeginInvoke(() => NoteActivity(what)); return; }
         _activity.Text = $"Aakhri kaam ({DateTime.Now:HH:mm:ss}): {what}";
+    }
+}
+
+// App ke andar chhota setup guide: insaan ko kadam yahi dikh jayein,
+// bahar dhundna na pade.
+public sealed class SetupGuideForm : Form
+{
+    public SetupGuideForm()
+    {
+        Text = "HarkDesktop — setup guide";
+        Width = 520;
+        Height = 560;
+        StartPosition = FormStartPosition.CenterParent;
+        FormBorderStyle = FormBorderStyle.FixedDialog;
+        MaximizeBox = false;
+        MinimizeBox = false;
+        BackColor = Theme.Bg;
+        ForeColor = Theme.Text;
+        Font = Theme.Body;
+        Icon = TrayApp.MakeIcon(Theme.Accent);
+
+        var text = new TextBox
+        {
+            Multiline = true,
+            ReadOnly = true,
+            ScrollBars = ScrollBars.Vertical,
+            Left = 20, Top = 16, Width = 464, Height = 440,
+            BackColor = Theme.Surface,
+            ForeColor = Theme.Text,
+            BorderStyle = BorderStyle.FixedSingle,
+            Font = new Font("Segoe UI", 10),
+            Text =
+                "SETUP — 5 KADAM\r\n\r\n" +
+                "1. Relay ka pata dalo\r\n" +
+                "   Mukhya khidki me \"Relay ka pata\" me apne relay ka pata " +
+                "likho (jaise https://harkphone-relay.<account>.workers.dev) " +
+                "aur \"Naam / relay save karo\" dabao. Relay tumhara apna hona " +
+                "chahiye — kisi aur ke relay par apna PC kabhi mat jodo. " +
+                "Relay banana agent ka kaam hai (repo ki SKILL.md me poora tareeka hai).\r\n\r\n" +
+                "2. Jodi-code agent ko batao\r\n" +
+                "   Khidki me 6-ank ka code dikhega. \"Copy karo\" dabakar code " +
+                "agent ko bhej do. Code 10 minute chalta hai, ek hi baar.\r\n\r\n" +
+                "3. Jaanch karo\r\n" +
+                "   Agent claim kare to haalat \"Juda hua\" ho jayegi aur " +
+                "floating button neela ho jayega. Agent kaam kare to screen " +
+                "kinaare neela glow dikhega aur jahan click/type hoga wahan " +
+                "gol nishaan banega.\r\n\r\n" +
+                "4. PowerShell ijazat (sirf zaroorat par)\r\n" +
+                "   Default band hai. Agent ko command chalana ho tabhi chalu " +
+                "karo, kaam ho jaye to band kar do. Ijazat matlab poora control.\r\n\r\n" +
+                "5. Pause hamesha haath me hai\r\n" +
+                "   Floating button par click, tray menu, ya Ctrl+Alt+P — " +
+                "agent ka haath turant ruk jata hai. Button ghaseet kar " +
+                "apni jagah rakh sakte ho; right-click par menu khulta hai.\r\n\r\n" +
+                "SURAKSHA\r\n" +
+                "• Banking / password-manager par agent ka haath band hai.\r\n" +
+                "• Password, OTP khud bharo — agent se type mat karwao.\r\n" +
+                "• PC lock/so jaye to judav ruk jata hai; lock agent nahi khol sakta.\r\n" +
+                "• UAC (admin ijazat) wali khidki par haan/na tumhe khud karna hoga.\r\n" +
+                "• Jodi todni ho to tray menu me \"Jodi todo\" hai — naya code banega.\r\n\r\n" +
+                "ADCHAN AAYE TO\r\n" +
+                "• \"Relay se jud raha hai\" atka rahe: relay pata galat hai ya " +
+                "internet band hai. Pata parkho, app band karke dobara kholo.\r\n" +
+                "• Code kaam na kare: 10 minute beet gaye honge. App dobara " +
+                "kholo, naya code agent ko turant batao.\r\n" +
+                "• SmartScreen chetaavni: file isi repo ke release se hai to " +
+                "\"More info\" → \"Run anyway\".",
+        };
+        text.Select(0, 0);
+
+        var close = new RoundedButton
+        {
+            Text = "Samajh gaya",
+            Left = 20, Top = 468, Width = 464, Height = 42,
+        };
+        close.Click += (_, _) => Close();
+
+        Controls.AddRange(new Control[] { text, close });
+        AcceptButton = close;
     }
 }

@@ -16,6 +16,61 @@ sambhalta hai; har device ke saath `kind` field aata hai (`phone` ya
 `desktop`). Koi tracker nahi, koi bahari server nahi: PC sirf **user ke
 apne relay** se judta hai.
 
+## v0.2.0 me naya
+
+- **Neela glow kinara** — agent command chalaye to screen ke chaaron
+  kinaare halki neeli roshni (browser control jaisi). Click-through hai,
+  kaam me adchan nahi; kaam khatm ke ~1.5 second baad bujh jati hai.
+- **Floating button** — screen par tairta gol button, ghaseet kar jagah
+  badlo (yaad rehti hai). Rang se haalat: neela = juda, hara chamakta =
+  agent kaam kar raha hai, laal = Pause, narangi = jodi ka intezaar,
+  bhoora = offline. **Click = Pause on/off turant.** Right-click menu:
+  Pause, khidki kholo, update check, chhupao, band karo.
+- **Click nishaan** — jahan agent click/type kare wahan kuch pal gol
+  ripple dikhta hai, taaki dikhe haath kahan laga.
+- **Background chaal** — `screen/tap/type/screenshot --window <title>`
+  (ya `--process <naam>`) se kaam usi window par hota hai **bina focus/
+  cursor chhine**: user apna kaam karta rahe, agent dusri window me.
+  Click/type pattern (Invoke/Value) se hota hai; pattern na mile to
+  `BACKGROUND_NEEDS_FOREGROUND` error — mouse/keyboard tabhi chalega jab
+  `--allow-foreground` do (user se poochh kar). `open --background` app
+  ko focus chhine bina kholne ki koshish karta hai (har app maanta nahi).
+- **Raftaar/pakka jawab** — screenshot 960px chauda, JPEG quality 65
+  (jawab beech me tootta nahi). Padhne wale command (screen/windows/
+  status/screenshot/ls) ka jawab toote to helper 2 baar khud dobara
+  koshish karta hai; type/shell/click kabhi dobara nahi bheje jate.
+- **Copy button** jodi-code ke paas, aur app ke andar **Setup guide**.
+- **Halkaapan** — single-file compression se exe chhota, pdb publish me
+  nahi; glow/floating ki animation sirf kaam ke samay, dheemi; idle me
+  koi timer nahi chalta.
+- **Ek theme** — gehra kaala canvas + ek neela accent, main khidki,
+  floating button aur glow teeno me.
+
+### Alag desktop wali chaal — asal seema (research)
+
+"Agent alag chhote desktop me kaam kare, user apna kaam kare" — Windows
+par iske raaste parkhe gaye:
+
+- **Virtual Desktop**: public API (`IVirtualDesktopManager`) sirf
+  **apni** window dusre desktop par bhej sakta hai, dusre app ki nahi;
+  naya desktop banana/switch karna undocumented API se hota hai jiske
+  GUID har bade Windows update me badal jate hain — nazuk, product ke
+  liye theek nahi. Aur `SendInput` (mouse/keyboard) hamesha saamne wale
+  desktop ko jata hai, isliye wahan bhi pattern hi raasta banta.
+- **Alag user session / RDP loopback**: Windows ke aam edition me ek
+  samay ek hi interactive session; RDP se judne par console session
+  lock ho jata hai — saath-saath kaam nahi hota.
+- **Windows Sandbox**: sirf Pro/Enterprise, har baar khaali nayi
+  machine — user ke app/file wahan nahi hote. Alag kaam ke liye chal
+  sakta hai (sandbox ke andar HarkDesktop jod do), roz ke kaam ke liye nahi.
+- **Background UIA (chuna gaya raasta)**: naam di window ka dhacha
+  padhna, pattern se click/type, `PrintWindow` se background tasveer —
+  ye sab bina focus/cursor chhine hota hai, chahe window peeche ho ya
+  dusre virtual desktop par. Seema: jahan pattern nahi (canvas, game,
+  kuch purane app) wahan mouse/keyboard lagega aur wo saamne wali
+  window par hi chalta hai — tab app saaf error deta hai, chupchaap
+  user ka cursor nahi chheenta.
+
 | Hissa | Kahan |
 |---|---|
 | `app/` | Windows tray app (C#) — screen padhna, click/type/key, shell toggle |
@@ -58,7 +113,8 @@ apne relay** se judta hai.
    (`https://harkphone-relay.<account>.workers.dev` jaisa). Release build
    me pehle se kisi relay ka pata ho to use **apne relay se badlo** —
    kisi aur ke relay par apna PC kabhi mat jodo.
-5. **Jodo** dabao — 6-ank ka code dikhega.
+5. 6-ank ka jodi-code dikhega — **Copy karo** dabakar agent ko bhej do.
+   Kadam bhool jao to khidki me **Setup guide** button hai.
 
 PC chalu aur jaaga hua rehna chahiye: sleep/lock par judav ruk jata hai.
 Lambi der ke kaam ke liye Windows ki sleep setting dekh lo.
@@ -87,15 +143,15 @@ python3 helper/harkdesktop.py screen <pc-naam> # saamne wali window ka dhacha
 harkdesktop.py devices [--all]                  # jude PC (--all par phone bhi)
 harkdesktop.py claim <code>                     # jodi-code pakka karo
 harkdesktop.py unpair <pc>                      # jodi todo
-harkdesktop.py screen <pc>                      # window ka dhacha, @e12 ref wali lines
-harkdesktop.py tap <pc> @e12                    # ref se click
+harkdesktop.py screen <pc> [--window <title>]   # window ka dhacha, @e12 ref wali lines
+harkdesktop.py tap <pc> @e12 [--window <title>] # ref se click (background bhi)
 harkdesktop.py tap <pc> --text "Save"           # label se click
 harkdesktop.py tap <pc> <x> <y>                 # coordinate (aakhri raasta)
-harkdesktop.py type <pc> [--ref @e3] [--append] <text...>
+harkdesktop.py type <pc> [--ref @e3] [--append] [--window <title>] <text...>
 harkdesktop.py key <pc> ctrl+s                  # enter, esc, alt+tab, ctrl+shift+t...
 harkdesktop.py scroll <pc> [up|down] [--ref @e3]
-harkdesktop.py screenshot <pc> <outfile>        # JPEG file me
-harkdesktop.py open <pc> <app-naam...>          # naam se app; path do to path se
+harkdesktop.py screenshot <pc> <outfile> [--window <title>]  # JPEG, 960px
+harkdesktop.py open <pc> [--background] <app-naam...>  # naam se app; path do to path se
 harkdesktop.py ls <pc> [path]                   # folder ki suchi
 harkdesktop.py shell <pc> <command...> [--cmd] [--timeout ms]
 harkdesktop.py wait <pc> --text "..." | --gone "..." | --window "..." [--timeout ms]
@@ -149,13 +205,13 @@ bhejta hai. Baaki raaste: `GET /devices` (har device me `kind`:
 
 | Command | Args | Kaam |
 |---|---|---|
-| `screen` | — | Saamne wali window ka dhacha |
-| `tap` | `{ref}` \| `{text}` \| `{x, y}` | Click |
-| `type` | `{ref?, text, append?}` | Text likho (`append` na ho to purana badal jata hai) |
-| `key` | `{keys:"enter"\|"ctrl+s"}` | Key combo |
-| `scroll` | `{direction, ref?}` | Scroll (`up`/`down`) |
-| `screenshot` | — | JPEG tasveer |
-| `open_app` | `{name}` \| `{path}` | App kholo |
+| `screen` | `{window?\|process?}` | Window ka dhacha (naam do to background) |
+| `tap` | `{ref}` \| `{text}` \| `{x, y}`, `window?/process?`, `allow_foreground?` | Click (background me pattern se) |
+| `type` | `{ref?, text, append?, window?/process?, allow_foreground?}` | Text likho (`append` na ho to purana badal jata hai) |
+| `key` | `{keys:"enter"\|"ctrl+s"}` | Key combo (saamne wali window ko) |
+| `scroll` | `{direction, ref?}` | Scroll (`up`/`down`, saamne wali window par) |
+| `screenshot` | `{window?\|process?}` | JPEG tasveer, 960px (background window ki bhi) |
+| `open_app` | `{name}` \| `{path}`, `background?` | App kholo |
 | `list_files` | `{path?}` | Folder suchi (path na do to aam jagah) |
 | `shell` | `{command, shell:"powershell"\|"cmd", timeout_ms}` | Command chalao — PC par toggle band ho to error |
 | `wait_for` | `{text\|text_gone\|window, timeout_ms}` | Kuch dikhne/hatne ka intezaar |
@@ -176,8 +232,8 @@ Screen jawab:
 }
 ```
 
-Screenshot jawab: `{"format":"jpeg", "base64":"...", "width":1920,
-"height":1080}` — helper use file me likh deta hai.
+Screenshot jawab: `{"format":"jpeg", "base64":"...", "width":960,
+"height":540, "background":false}` — helper use file me likh deta hai.
 
 Batch ki misaal:
 

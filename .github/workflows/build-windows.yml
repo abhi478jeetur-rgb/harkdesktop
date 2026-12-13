@@ -27,7 +27,9 @@ jobs:
         shell: pwsh
         run: |
           Copy-Item README.md publish/
+          Get-ChildItem publish | ForEach-Object { "{0}  {1} bytes" -f $_.Name, $_.Length }
           Compress-Archive -Path publish/* -DestinationPath HarkDesktop-win-x64.zip
+          "zip  {0} bytes" -f (Get-Item HarkDesktop-win-x64.zip).Length
           Get-FileHash HarkDesktop-win-x64.zip -Algorithm SHA256
       - uses: actions/upload-artifact@v4
         with:
@@ -41,4 +43,4 @@ jobs:
         run: |
           gh release create $env:GITHUB_REF_NAME HarkDesktop-win-x64.zip `
             --title "HarkDesktop $env:GITHUB_REF_NAME" `
-            --notes "Windows tray app: zip kholo, HarkDesktop.exe chalao, screen par dikha 6-ank jodi-code agent ko batao. PowerShell ijazat default band hai. SmartScreen chetaavni aaye to More info -> Run anyway (app abhi unsigned hai)."
+            --notes "Windows tray app: zip kholo, HarkDesktop.exe chalao, screen par dikha 6-ank jodi-code agent ko batao (Copy button bhi hai). Agent kaam kare to screen kinaare neela glow, click/type par gol nishaan, floating button se ek click me Pause. Background chaal: naam di window par bina focus/cursor chhine kaam. PowerShell ijazat default band hai. SmartScreen chetaavni aaye to More info -> Run anyway (app abhi unsigned hai). Poora setup guide repo ki SKILL.md me hai."

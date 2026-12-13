@@ -56,6 +56,106 @@ public static class Native
         return false;
     }
 
+    // Type ke nishaan ke liye caret (likhne wali jagah) ka pata.
+    // Na mile to false — nishaan element ke beech me lagega.
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Rect { public int Left, Top, Right, Bottom; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct GuiThreadInfo
+    {
+        public uint CbSize, Flags;
+        public IntPtr HwndActive, HwndFocus, HwndCapture, HwndMenuOwner,
+            HwndMoveSize, HwndCaret;
+        public Rect RcCaret;
+    }
+
+    [DllImport("user32.dll")] private static extern bool GetGUIThreadInfo(uint threadId, ref GuiThreadInfo info);
+    [DllImport("user32.dll")] private static extern bool ClientToScreen(IntPtr hWnd, ref System.Drawing.Point point);
+    [DllImport("user32.dll")] private static extern bool GetCursorPos(out System.Drawing.Point point);
+
+    public static bool TryGetCaretPoint(out System.Drawing.Point point)
+    {
+        point = System.Drawing.Point.Empty;
+        var foreground = GetForegroundWindow();
+        if (foreground == IntPtr.Zero) return false;
+        var threadId = GetWindowThreadProcessId(foreground, out _);
+        var info = new GuiThreadInfo { CbSize = (uint)Marshal.SizeOf<GuiThreadInfo>() };
+        if (!GetGUIThreadInfo(threadId, ref info)) return false;
+        if (info.HwndCaret == IntPtr.Zero || info.RcCaret.Bottom <= info.RcCaret.Top)
+            return false;
+        point = new System.Drawing.Point(info.RcCaret.Left, info.RcCaret.Top);
+        return ClientToScreen(info.HwndCaret, ref point);
+    }
+
+    public static System.Drawing.Point CursorPoint()
+    {
+        GetCursorPos(out var point);
+        return point;
+    }
+
+    // Background me app kholo: window dikhe par focus na chhine
+    // (SW_SHOWNOACTIVATE). Har app maanta nahi — kuch phir bhi
+    // saamne aa jate hain, ye Windows ki seema hai.
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct ShellExecuteInfo
+    {
+        public int CbSize;
+        public uint Mask;
+        public IntPtr Hwnd;
+        public string? Verb;
+        public string? File;
+        public string? Parameters;
+        public string? Directory;
+        public int Show;
+        public IntPtr InstApp;
+        public IntPtr IdList;
+        public string? Class;
+        public IntPtr ClassKey;
+        public uint HotKey;
+        public IntPtr Icon;
+        public IntPtr Process;
+    }
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool ShellExecuteEx(ref ShellExecuteInfo info);
+
+    public static bool ShellOpenNoActivate(string target)
+    {
+        var info = new ShellExecuteInfo
+        {
+            CbSize = Marshal.SizeOf<ShellExecuteInfo>(),
+            Mask = 0x00000100, // SEE_MASK_NOASYNC
+            File = target,
+            Show = 4,          // SW_SHOWNOACTIVATE
+        };
+        return ShellExecuteEx(ref info);
+    }
+
+    // Background window ki tasveer bina saamne laye (PrintWindow).
+    // Kuch app (game/hardware-accelerated) khaali tasveer dete hain.
+    [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hWnd, out Rect rect);
+    [DllImport("user32.dll")] private static extern bool PrintWindow(IntPtr hWnd, IntPtr hdc, uint flags);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+
+    public static System.Drawing.Bitmap? PrintWindowBitmap(IntPtr hWnd)
+    {
+        if (!GetWindowRect(hWnd, out var rect)) return null;
+        var width = rect.Right - rect.Left;
+        var height = rect.Bottom - rect.Top;
+        if (width <= 0 || height <= 0) return null;
+        var bitmap = new System.Drawing.Bitmap(width, height);
+        using var g = System.Drawing.Graphics.FromImage(bitmap);
+        var hdc = g.GetHdc();
+        try
+        {
+            // PW_RENDERFULLCONTENT = 2: DirectComposition wali window bhi aaye.
+            if (!PrintWindow(hWnd, hdc, 2)) { bitmap.Dispose(); return null; }
+        }
+        finally { g.ReleaseHdc(hdc); }
+        return bitmap;
+    }
+
     public sealed record WindowInfo(IntPtr Handle, string Title, string Process, uint Pid);
 
     public static List<WindowInfo> VisibleWindows()

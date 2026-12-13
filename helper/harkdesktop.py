@@ -14,15 +14,20 @@ Commands:
   devices [--all]                  jude PC (sirf desktop; --all par phone bhi)
   claim <code>                     PC par dikha 6-ank jodi-code pakka karo
   unpair <pc>                      jodi todo
-  screen <pc>                      saamne wali window ka dhacha (@e12 ref wali lines)
+  screen <pc> [--window <title> | --process <naam>]
+                                   window ka dhacha (@e12 ref wali lines);
+                                   naam do to background window, bina focus chhine
   tap <pc> @e12                    ref se click
   tap <pc> --text "Save"           label se click
   tap <pc> <x> <y>                 coordinate se click (aakhri raasta)
   type <pc> [--ref @e3] [--append] <text...>
   key <pc> ctrl+s                  key combo (enter, esc, alt+tab, ctrl+shift+t...)
   scroll <pc> [up|down] [--ref @e3]
-  screenshot <pc> <outfile>        JPEG tasveer file me
-  open <pc> <app-naam...>          naam se app kholo (path do to path se)
+  screenshot <pc> <outfile> [--window <title> | --process <naam>]
+                                   JPEG tasveer file me (960px, halki)
+  open <pc> [--background] <app-naam...>
+                                   naam se app kholo (path do to path se);
+                                   --background = focus chhine bina kholne ki koshish
   ls <pc> [path]                   folder ki suchi
   shell <pc> <command...> [--cmd] [--timeout ms]
                                    PowerShell (default) ya cmd; PC par
@@ -55,9 +60,11 @@ Exit code: 0 theek, 1 galti, 2 istemal/config ki galti,
 """
 
 import base64
+import http.client
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -100,10 +107,30 @@ def config():
     return relay, token
 
 
-def request(method, path, body=None, timeout_s=45):
+class TransportError(Exception):
+    """Relay se judav beech me toota — jawab aaya hi nahi."""
+
+
+def request(method, path, body=None, timeout_s=45, retries=0):
+    attempt = 0
+    while True:
+        try:
+            return _request_once(method, path, body, timeout_s)
+        except TransportError as e:
+            if attempt >= retries:
+                fail(str(e))
+            attempt += 1
+            print(
+                f"judav toota, dobara koshish {attempt}/{retries}...",
+                file=sys.stderr,
+            )
+            time.sleep(0.6 * attempt)
+
+
+def _request_once(method, path, body=None, timeout_s=45):
     relay, token = config()
     data = None
-    headers = {"Authorization": f"Bearer {token}", "User-Agent": "HarkDesktopHelper/1.0"}
+    headers = {"Authorization": f"Bearer {token}", "User-Agent": "HarkDesktopHelper/0.2.0"}
     if body is not None:
         data = json.dumps(body).encode("utf-8")
         headers["Content-Type"] = "application/json"
@@ -114,10 +141,17 @@ def request(method, path, body=None, timeout_s=45):
             raw = resp.read().decode("utf-8", "replace")
             return resp.status, _parse_json(raw, resp.status)
     except urllib.error.HTTPError as e:
-        raw = e.read().decode("utf-8", "replace")
+        try:
+            raw = e.read().decode("utf-8", "replace")
+        except (http.client.RemoteDisconnected, http.client.IncompleteRead,
+                ConnectionResetError, BrokenPipeError) as cut:
+            raise TransportError(f"relay ka jawab beech me toota: {cut}")
         return e.code, _parse_json(raw, e.code, fallback_error=e.reason)
+    except (http.client.RemoteDisconnected, http.client.IncompleteRead,
+            ConnectionResetError, BrokenPipeError) as e:
+        raise TransportError(f"relay ka jawab beech me toota: {e}")
     except urllib.error.URLError as e:
-        fail(f"relay tak nahi pahunche ({relay}): {e.reason}")
+        raise TransportError(f"relay tak nahi pahunche ({relay}): {e.reason}")
     except TimeoutError:
         fail("relay ne samay par jawab nahi diya")
 
@@ -154,13 +188,21 @@ def print_json(value):
     print(json.dumps(value, ensure_ascii=False, indent=2))
 
 
+# Sirf padhne wale command dobara bhejne par nuksaan nahi hota.
+# type/shell/click/key dohra bhejne se dohra kaam ho sakta hai — kabhi nahi.
+READ_ONLY_CMDS = {"screen", "windows", "status", "screenshot", "list_files"}
+
+
 def send_command(device, cmd, args, timeout_ms=None):
     body = {"device": device, "cmd": cmd, "args": args}
     timeout_s = 45
     if timeout_ms:
         body["timeout_ms"] = int(timeout_ms)
         timeout_s = int(timeout_ms) / 1000 + 15
-    status, data = request("POST", "/command", body, timeout_s=timeout_s)
+    status, data = request(
+        "POST", "/command", body, timeout_s=timeout_s,
+        retries=2 if cmd in READ_ONLY_CMDS else 0,
+    )
     ensure_ok(status, data)
     return data.get("result")
 
@@ -189,7 +231,7 @@ def cmd_devices(args):
     unknown = [a for a in args if a != "--all"]
     if unknown:
         fail(f"devices ka anjaan hissa: {' '.join(unknown)}", 2)
-    status, data = request("GET", "/devices")
+    status, data = request("GET", "/devices", retries=2)
     ensure_ok(status, data)
     devices = data.get("devices", [])
     shown = [d for d in devices if show_all or d.get("kind") == "desktop"]
@@ -246,34 +288,63 @@ def cmd_unpair(args):
 # Screen / click / type / key / scroll
 # ---------------------------------------------------------------------------
 
+def extract_target(args):
+    """--window <title> / --process <naam> / --allow-foreground nikalo.
+
+    Baaki args wapas; target dict command args me mil jata hai.
+    """
+    target = {}
+    rest = []
+    i = 0
+    while i < len(args):
+        flag = args[i]
+        if flag in ("--window", "--process") and i + 1 < len(args):
+            target[flag[2:]] = args[i + 1]
+            i += 2
+        elif flag == "--allow-foreground":
+            target["allow_foreground"] = True
+            i += 1
+        else:
+            rest.append(flag)
+            i += 1
+    return target, rest
+
 def cmd_screen(args):
-    need(args, 1, "screen <pc>")
-    print_json(send_command(args[0], "screen", {}))
+    need(args, 1, "screen <pc> [--window <title> | --process <naam>]")
+    target, rest = extract_target(args[1:])
+    if rest:
+        fail(f"screen ka anjaan hissa: {' '.join(rest)}", 2)
+    print_json(send_command(args[0], "screen", target))
 
 
 def cmd_tap(args):
     need(args, 2, 'tap <pc> @e12 | tap <pc> --text "Save" | tap <pc> <x> <y>')
-    device, rest = args[0], args[1:]
+    device = args[0]
+    target, rest = extract_target(args[1:])
+    if not rest:
+        fail('tap ke liye @e12, --text "Save", ya x y chahiye', 2)
     if rest[0] == "--text":
         need(rest, 2, 'tap <pc> --text "Save"')
-        print_json(send_command(device, "tap", {"text": " ".join(rest[1:])}))
+        print_json(send_command(device, "tap",
+                                {**target, "text": " ".join(rest[1:])}))
         return
     if rest[0].startswith("@") or (rest[0].startswith("e") and rest[0][1:].isdigit()):
         ref = rest[0] if rest[0].startswith("@") else "@" + rest[0]
-        print_json(send_command(device, "tap", {"ref": ref}))
+        print_json(send_command(device, "tap", {**target, "ref": ref}))
         return
-    need(args, 3, "tap <pc> <x> <y>")
+    need(rest, 2, "tap <pc> <x> <y>")
     try:
         x, y = int(rest[0]), int(rest[1])
     except ValueError:
         fail("tap ke liye @e12 jaisa ref, --text, ya x y ank chahiye", 2)
-    print_json(send_command(device, "tap", {"x": x, "y": y}))
+    print_json(send_command(device, "tap", {**target, "x": x, "y": y}))
 
 
 def cmd_type(args):
     need(args, 2, "type <pc> [--ref @e3] [--append] <text...>")
-    device, rest = args[0], list(args[1:])
-    type_args = {}
+    device = args[0]
+    target, rest = extract_target(list(args[1:]))
+    type_args = dict(target)
     while rest:
         if rest[0] == "--ref":
             need(rest, 2, "type <pc> --ref @e3 <text...>")
@@ -296,16 +367,18 @@ def cmd_type(args):
 
 def cmd_key(args):
     need(args, 2, "key <pc> ctrl+s")
-    keys = " ".join(args[1:]).strip()
+    target, rest = extract_target(args[1:])
+    keys = " ".join(rest).strip()
     if not keys:
         fail("key ke liye combo chahiye, jaise enter ya ctrl+s", 2)
-    print_json(send_command(args[0], "key", {"keys": keys}))
+    print_json(send_command(args[0], "key", {**target, "keys": keys}))
 
 
 def cmd_scroll(args):
     need(args, 1, "scroll <pc> [up|down] [--ref @e3]")
-    device, rest = args[0], list(args[1:])
-    scroll_args = {"direction": "down"}
+    device = args[0]
+    target, rest = extract_target(list(args[1:]))
+    scroll_args = {**target, "direction": "down"}
     while rest:
         if rest[0] == "--ref":
             need(rest, 2, "scroll <pc> [up|down] --ref @e3")
@@ -321,8 +394,11 @@ def cmd_scroll(args):
 
 
 def cmd_screenshot(args):
-    need(args, 2, "screenshot <pc> <outfile>")
-    result = send_command(args[0], "screenshot", {}, timeout_ms=30000)
+    need(args, 2, "screenshot <pc> <outfile> [--window <title> | --process <naam>]")
+    target, rest = extract_target(args[1:])
+    if not rest:
+        fail("screenshot ke liye outfile chahiye", 2)
+    result = send_command(args[0], "screenshot", target, timeout_ms=30000)
     encoded = None
     if isinstance(result, dict):
         for key in ("base64", "image_base64", "screenshot_base64", "data"):
@@ -339,7 +415,7 @@ def cmd_screenshot(args):
         raw = base64.b64decode(encoded, validate=True)
     except (ValueError, base64.binascii.Error) as e:
         fail(f"screenshot base64 theek nahi hai: {e}")
-    outfile = args[1]
+    outfile = rest[0]
     parent = os.path.dirname(os.path.abspath(outfile))
     os.makedirs(parent, exist_ok=True)
     with open(outfile, "wb") as f:
@@ -364,8 +440,12 @@ def cmd_screenshot(args):
 # ---------------------------------------------------------------------------
 
 def cmd_open(args):
-    need(args, 2, "open <pc> <app-naam...> | open <pc> --path <path>")
+    need(args, 2, "open <pc> [--background] <app-naam...> | open <pc> --path <path>")
     device, rest = args[0], list(args[1:])
+    background = "--background" in rest
+    rest = [a for a in rest if a != "--background"]
+    if not rest:
+        fail("open ke liye app ka naam ya --path chahiye", 2)
     if rest[0] == "--path":
         need(rest, 2, "open <pc> --path <path>")
         open_args = {"path": " ".join(rest[1:])}
@@ -376,6 +456,8 @@ def cmd_open(args):
             open_args = {"path": target}
         else:
             open_args = {"name": target}
+    if background:
+        open_args["background"] = True
     print_json(send_command(device, "open_app", open_args, timeout_ms=30000))
 
 

@@ -8,8 +8,14 @@
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
     <AssemblyName>HarkDesktop</AssemblyName>
     <RootNamespace>HarkDesktop</RootNamespace>
-    <Version>0.1.0</Version>
+    <Version>0.2.0</Version>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <!-- Halkaapan: single-file ke andar compression (exe chhota),
+         pdb publish me nahi, faltu bhasha-resource nahi. -->
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="FlaUI.UIA3" Version="5.0.0" />

@@ -17,6 +17,9 @@ public sealed class Config
     public bool Paired { get; set; }
     public bool AllowShell { get; set; } // kachcha PowerShell/cmd: default BAND
     public bool AutoStart { get; set; } = true;
+    public bool FloatVisible { get; set; } = true; // floating button dikhe ya nahi
+    public int FloatX { get; set; } = -1;          // floating button ki jagah (-1 = default)
+    public int FloatY { get; set; } = -1;
     public List<string> AllowedFolders { get; set; } = new();
 
     public static string Dir =>
