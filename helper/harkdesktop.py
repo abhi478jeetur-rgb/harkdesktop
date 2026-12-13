@@ -68,7 +68,11 @@ Commands:
   focus <pc> <title...> | focus <pc> --process <naam>
   status <pc>                      PC ki haalat (window, shell toggle, aadi)
   plan <pc> [--goal ..] [--doing ..] [--not-doing ..] [--next ..] [--using ..] [--clear]
-                                   Live panel par agent ki soch dikhao
+                                   [--task "text"]... [--task-done "text"]...
+                                   Live panel par agent ki soch + task list dikhao.
+                                   --task = bacha task, --task-done = ho gaya (tick).
+                                   Poori list har baar bhejo; jaise task ho,
+                                   use --task-done karke dobara bhejo.
   notify <pc> [--title ..] [--url https://..] <text...>
                                    PC par Windows notification; click par url khule.
                                    Malik chat me na ho tab jawab ki khabar ke liye
@@ -218,7 +222,7 @@ class TransportError(Exception):
     """Relay se judav beech me toota — jawab aaya hi nahi (ya adhoora aaya)."""
 
 
-VERSION = "0.6.3"
+VERSION = "0.6.4"
 STATS = {"requests": 0, "transport_errors": 0, "pieces": 0, "piece_retries": 0,
          "piece_splits": 0, "read_retries": 0, "outcome_checks": 0, "resent_same_rid": 0,
          "route_direct": 0, "route_relay": 0, "route_switches": 0}
@@ -264,8 +268,17 @@ def _raw_request(base_token, method, path, body=None, timeout_s=45):
         data = json.dumps(body).encode("utf-8")
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(base + path, data=data, headers=headers, method=method)
+    opener = urllib.request
+    # Tailscale seedha raasta Muse VM se proxy port 3130 se jaata hai.
+    proxy = os.environ.get("HARKDESKTOP_DIRECT_PROXY", "").strip()
+    if not proxy and ("://100." in base):
+        hp = os.environ.get("HTTPS_PROXY", "")
+        if hp:
+            proxy = hp.rsplit(":", 1)[0] + ":3130"
+    if proxy and ("://100." in base):
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
     try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        with (opener.open(req, timeout=timeout_s) if hasattr(opener,'open') else opener.urlopen(req, timeout=timeout_s)) as resp:
             raw = resp.read().decode("utf-8", "replace")
             return resp.status, _parse_json(raw, resp.status, strict=True)
     except urllib.error.HTTPError as e:
@@ -978,7 +991,8 @@ def cmd_status(args):
 
 
 def cmd_plan(args):
-    need(args, 2, 'plan <pc> --doing "..." [--goal/--not-doing/--next/--using "..."] [--clear]')
+    need(args, 2, 'plan <pc> --doing "..." [--goal/--not-doing/--next/--using "..."] '
+                  '[--task "..."]... [--task-done "..."]... [--clear]')
     device, rest = args[0], list(args[1:])
     flags = {"--goal": "goal", "--doing": "doing", "--not-doing": "not_doing",
              "--next": "next", "--using": "using"}
@@ -989,6 +1003,10 @@ def cmd_plan(args):
         if flag in ("--clear", "--done", "--stuck"):
             body[flag[2:]] = True
             i += 1
+        elif flag in ("--task", "--task-done") and i + 1 < len(rest):
+            body.setdefault("tasks", []).append(
+                {"text": rest[i + 1], "done": flag == "--task-done"})
+            i += 2
         elif flag in flags and i + 1 < len(rest):
             body[flags[flag]] = rest[i + 1]
             i += 2
