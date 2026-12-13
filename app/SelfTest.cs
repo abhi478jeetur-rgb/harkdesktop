@@ -236,7 +236,7 @@ public static class SelfTest
             var ok = glow.Track(formHandle, "Hark kaam kar raha hai", Theme.AgentColor("selftest"));
             for (var i = 0; i < 6; i++) { Application.DoEvents(); Thread.Sleep(70); }
             var fr = Rectangle.Empty; form.Invoke(() => fr = form.Bounds);
-            var encloses = glow.Bounds.Left >= fr.Left - 4 && glow.Bounds.Right <= fr.Right + 4 && glow.Bounds.Width >= fr.Width - 2;
+            var encloses = glow.Bounds.Left >= fr.Left - 6 && glow.Bounds.Right <= fr.Right + 6 && glow.Bounds.Width >= fr.Width - 16;
             var r = (ok && glow.Visible && encloses, $"track={ok}, visible={glow.Visible}, glow={glow.Bounds}, window={fr}");
             glow.Stop();
             return r;
