@@ -338,6 +338,77 @@ python3 helper/harkdesktop.py plan <pc> --goal "GitHub repo ka README sudhaarna"
 
 **Selftest.** Har build par GitHub Actions `HarkDesktop.exe --selftest` chalata hai (asli Windows); fail ho to release nahi banti. Report release me `selftest.json`.
 
+## 6d. v0.6 — kai agent saath, aur bada jawab kabhi nahi tootta (zaroor padho)
+
+**Bada jawab (screenshot, screen dhacha, shell output):** relay ka raasta bade
+HTTP jawab ko beech me gira deta tha (asli naap: 1,369 byte ke gunaank par
+toot, 13-33 KB par bhi). Ab har bada jawab PC (ya naye relay) par rakha jata
+hai aur helper use **gine hue tukdon** me kheenchta hai: har tukde ke saath
+`seq`, `offset`, `len`, `sha256`; jo tukda gire **sirf wahi** dobara (do baar
+gire to 768 B ke chhote hisson me). Aakhir me poore ka sha256. Tasveer chhoti
+nahi ki jaati — ye ilaaj nahi tha. Iske liye helper v0.6 chahiye (repo ka
+`helper/harkdesktop.py`); purana helper chalta rahega par bada jawab toot sakta hai.
+
+**Padhna vs likhna:** padhne wale command (screen/windows/map/status/screenshot)
+judav toote to helper khud 4 baar tak thoda ruk kar dobara maangta hai.
+Likhne wale (tap/type/key/shell/open/batch) **kabhi andhe dobara nahi** jaate:
+har ek ke saath `_rid` jata hai; judav toote to helper PC se `outcome` poochhta
+hai — `sent` = nateeja PC ki yaad se, `not_sent` = wahi rid se ek baar (PC ek
+rid kabhi do baar nahi chalata), `unknown` = exit 4, pehle screen dekho.
+
+**Kai agent saath (5 tak parkha):**
+- Har agent apna naam rakhe: `export HARKDESKTOP_AGENT=Notepad-agent`. Panel par
+  har agent ka apna hissa (lakshya/abhi/kahaan/aage/lease) + apna "Roko".
+- `plan` ab sirf apne hisse me likhta hai — dusre agent ka plan nahi mitta.
+- **Lease:** ek window par ek samay ek hi agent likhe. Dusra aaye to
+  `LEASE_BUSY: lease dusre ke paas hai ...` — ruko, `board` dekho, ya dusri
+  window lo. Padhna sab kar sakte hain.
+- **Board:** `board <pc>` = saare agent ki haalat (goal/doing/next, window,
+  lease, paused) + saajha note. `board <pc> --note "Excel mera hai, 5 min"`.
+  Saamne (foreground) ka kaam karne se pehle board zaroor dekho.
+- Har agent ke ref (`@e12`, `@o3`) apne hain — dusre agent ki screen unhe nahi badalti.
+- **Malik ka haath sabse upar:** malik kisi ek agent ko panel ya khidki ke
+  upar wali goli se rok sakta hai (`AGENT_PAUSED` — baaki chalte rehte hain);
+  agent wali khidki par malik ka asli click bhi us agent ko turant rokta hai.
+  Agent khud ko kabhi "Chalao" nahi karta. Global Pause (Ctrl+Alt+P) waisa hi.
+- HarkDesktop ka apna panel/Pause/Update agent kabhi nahi dabata (`GUARD_BLOCKED`).
+
+**Focus aur type:**
+- `open --background` ab file path bhi Explorer ke raaste nahi kholta (wahi
+  focus chheenta tha); phir bhi koi app saamne aaye to turant wapas, aur jawab
+  me imaandaari se `focus_stolen`, `focus_stolen_ms`, `background`.
+- `focus` sirf **jaanch ke baad** "saamne aayi" bolta hai (`verified: true`),
+  warna `FOCUS_FAILED` ke saath asal saamne wali window ka naam.
+- `type` pehle value-set (pattern) se — focus nahi chahiye, parallel me
+  akshar nahi bigadte. Ref na do aur window me ek hi editor ho to wahi chunta
+  hai. Keyboard aakhri raasta (`--keyboard`): ek samay ek agent, **har akshar**
+  se pehle window ki jaanch (`WRONG_WINDOW` = kitne akshar gaye, baaki roke),
+  aur baad me padh kar `verified: true/false/null`. `verified:false` par dobara
+  mat bhejo — pehle screen dekho.
+
+**OCR naksha:** poori window, gehri theme par ulte rang ka doosra pass, button
+alag saaf ref (`[box]`), icon jaise kachre `[icon?]` alag. OCR ref par tap se
+pehle PC jagah dobara jaanchta hai (window hili? naksha 2 min se purana? wahan
+ab wahi text?) — na mile to `stale_ref` + **taaza naksha** saath me; andha
+click kabhi nahi. Dhacha bahut chhota ho (sirf Minimize/Close/System, jaise
+Calculator) to `screen` khud OCR naksha bhi deta hai; UWP ka andar wala app
+(ApplicationFrameHost ke andar CoreWindow) bhi padha jata hai. Khaali Notepad
+me bhi `[document] "(khaali editor)" type` ref aata hai.
+
+**Naye command:**
+```bash
+python3 helper/harkdesktop.py screenshot <pc> desk.jpg --desktop       # poora desktop (saare monitor)
+python3 helper/harkdesktop.py tile <pc> Notepad Chrome --process explorer   # barabar sajao
+python3 helper/harkdesktop.py tile <pc> Notepad Excel --keep "ChatGPT" --mode rows
+python3 helper/harkdesktop.py type <pc> --keyboard "sirf jab pattern na chale"
+```
+`tile` malik ki khidki (`--keep`, ya abhi saamne wali) ko nahi chhedta, focus
+nahi chheenta, aur jawab me har khidki ki maangi/mili jagah deta hai.
+
+**Full screen:** saamne full-screen khidki ho to bhi upar beech me
+"Hark: N agent kaam kar rahe · Sab roko" goli dikhti hai (click = Pause), aur
+har agent ki khidki ke upar uski apni "Roko" goli.
+
 ## 7. Permission / toggle (user ke haath me)
 
 | Cheez | Kahan | Default |

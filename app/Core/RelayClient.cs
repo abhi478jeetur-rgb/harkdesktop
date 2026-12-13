@@ -4,12 +4,38 @@ using System.Text.Json.Nodes;
 
 namespace HarkDesktop;
 
+// Relay ko PC ki pehchan chahiye (Config deta hai; test me nakli).
+public interface IRelayIdentity
+{
+    string Relay { get; }
+    string DeviceId { get; }
+    string Secret { get; }
+    string Name { get; }
+    bool Paired { get; set; }
+    void Save();
+    void ResetPairing();
+}
+
+public interface ICommandExecutor
+{
+    JsonNode Execute(string cmd, JsonObject args);
+}
+
 // Relay se WebSocket judav (HarkPhone wala hi relay, kind=desktop).
 // Pehli baar pair code ke saath, phir hello se. Gir jaye to khud judta hai.
+//
+// v0.6: command ek ke baad ek nahi, saath-saath chalte hain (16 tak). Pehle
+// receive loop har command ke khatam hone ka intezaar karta tha — ek agent ka
+// 30 s ka shell baaki 4 agent ke chhote command (aur tukde) ko rok deta tha,
+// relay timeout hota tha aur helper ko "Remote end closed" milta tha.
 public sealed class RelayClient
 {
-    private readonly Config _cfg;
-    private readonly CommandHandler _handler;
+    private readonly IRelayIdentity _cfg;
+    private readonly ICommandExecutor _handler;
+    private readonly SemaphoreSlim _parallel = new(16, 16);
+    private int _inFlight;
+    public int InFlight => Volatile.Read(ref _inFlight);
+    public int MaxSeenInFlight;
     private readonly Action<string> _onState; // tray haalat: pending/paired/offline/paused...
     private ClientWebSocket? _socket;
     private CancellationTokenSource _cts = new();
@@ -18,7 +44,7 @@ public sealed class RelayClient
     private readonly SemaphoreSlim _sendGate = new(1, 1);
     private string? _pairCode;
 
-    public RelayClient(Config cfg, CommandHandler handler, Action<string> onState)
+    public RelayClient(IRelayIdentity cfg, ICommandExecutor handler, Action<string> onState)
     {
         _cfg = cfg;
         _handler = handler;
@@ -207,31 +233,51 @@ public sealed class RelayClient
                 return;
         }
 
-        // Command: {id, cmd, args}
+        // Command: {id, cmd, args} — alag kaam par, receive loop agla
+        // message turant padhta hai (saath-saath command).
         var id = msg["id"]?.GetValue<string>();
         var cmd = msg["cmd"]?.GetValue<string>();
         if (id == null || cmd == null) return;
         var args = msg["args"] as JsonObject ?? new JsonObject();
+        _ = Task.Run(() => RunCommand(socket, id, cmd, args, token));
+    }
+
+    private async Task RunCommand(ClientWebSocket socket, string id, string cmd, JsonObject args, CancellationToken token)
+    {
+        try { await _parallel.WaitAsync(token); }
+        catch (OperationCanceledException) { return; }
+        var now = Interlocked.Increment(ref _inFlight);
+        if (now > MaxSeenInFlight) MaxSeenInFlight = now;
+        var piecesFlag = args["_pieces"]?.DeepClone(); // Execute ise hata deta hai
         JsonObject reply;
         try
         {
-            var result = await Task.Run(() => _handler.Execute(cmd, args), token);
+            // Lamba chalne wala command apne thread par (thread-pool bhookha na ho).
+            var result = await Task.Factory.StartNew(() => _handler.Execute(cmd, args), token,
+                TaskCreationOptions.LongRunning, TaskScheduler.Default);
             reply = new JsonObject { ["id"] = id, ["ok"] = true, ["result"] = result };
         }
         catch (CommandError e)
         {
+            var data = e.Data2?.DeepClone() as JsonObject ?? new JsonObject();
+            data["code"] = e.Code;
             reply = new JsonObject
             {
                 ["id"] = id, ["ok"] = false,
                 ["error"] = $"[{e.Code}] {e.Message}",
-                ["result"] = new JsonObject { ["code"] = e.Code },
+                ["result"] = BigStore.MaybeWrap(data, piecesFlag),
             };
         }
+        catch (OperationCanceledException) { Interlocked.Decrement(ref _inFlight); _parallel.Release(); return; }
         catch (Exception e)
         {
             Log.Write($"command fail ({cmd}): {e}");
             reply = new JsonObject { ["id"] = id, ["ok"] = false, ["error"] = e.Message };
         }
-        await SendReply(socket, reply, token);
+        Interlocked.Decrement(ref _inFlight);
+        _parallel.Release();
+        try { await SendReply(socket, reply, token); }
+        catch (Exception e) { Log.Write($"jawab nahi gaya ({cmd}): {e.Message}"); }
     }
+
 }

@@ -130,3 +130,10 @@ public static class Input
         for (var i = vks.Count - 1; i >= 0; i--) Send(Key(vks[i], up: true));
     }
 }
+
+// Asli mouse/keyboard ek samay ek hi agent chalaye. Pehle do agent ke akshar
+// aapas me ghul jaate the ("Parallel tttttttt", "Namaste gent 2 iiiii").
+public static class InputGate
+{
+    public static readonly object Lock = new();
+}

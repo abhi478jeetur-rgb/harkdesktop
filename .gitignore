@@ -3,3 +3,5 @@ obj/
 publish/
 *.zip
 __pycache__/
+fakepc/
+sim-*.json

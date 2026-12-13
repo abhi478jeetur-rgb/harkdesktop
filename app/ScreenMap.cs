@@ -22,29 +22,102 @@ namespace HarkDesktop;
 public static class ScreenMap
 {
     public sealed record Item(string Ref, string Kind, string Text, Rectangle Bounds);
+    public sealed record Checked(Rectangle Bounds, string Text, string Kind, string How);
 
+    // Har agent ka apna naksha (ref): A ka "map" B ke @o3 ko na badle.
+    private sealed class MapState
+    {
+        public Dictionary<string, Item> Refs = new();
+        public Dictionary<string, byte[]> Prints = new();
+        public Rectangle WindowRect;
+        public IntPtr Handle;
+        public DateTime At;
+    }
+    private static readonly PerAgent<MapState> States = new(() => new MapState());
     private static readonly object Gate = new();
-    private static Dictionary<string, Rectangle> _refs = new();
     private static string _lastHash = "";
     private static IntPtr _lastHandle;
     private static List<Item> _lastItems = new();
-    private static Rectangle _mapWindowRect;
-    private static IntPtr _mapHandle;
+    private static Dictionary<Rectangle, byte[]> _lastPrints = new();
+    public static TimeSpan MaxAge = TimeSpan.FromSeconds(120);
 
     public static bool IsMapRef(string r) => r.StartsWith("@o") || r.StartsWith("@w");
 
-    public static Rectangle Resolve(string r)
+    public static Rectangle Resolve(string r) => Verify(r, IntPtr.Zero).Bounds;
+
+    // Click se pehle pakki jaanch. Andha click kabhi nahi:
+    //  1) ref isi agent ke isi window ke naksha ka ho, naksha 2 min se purana na ho
+    //  2) window hili/badli na ho
+    //  3) OCR ref: us jagah ke pixel wahi hon, warna wahi jagah dobara OCR karke
+    //     text mile. Kuch na mile to taaza naksha ke saath saaf error.
+    public static Checked Verify(string r, IntPtr handle)
     {
+        var st = States.Current;
+        Item item; Rectangle mapRect; IntPtr mapHandle; DateTime at; byte[]? print;
         lock (Gate)
         {
-            if (!_refs.TryGetValue(r, out var b))
-                throw new CommandError("stale_ref", $"{r} purane naksha ka hai — dobara 'map' ya 'screen' lo");
-            // Andha click kabhi nahi: naksha ke baad window hili/badli to ruk jao.
-            if (r.StartsWith("@o") && (!Native.GetWindowRectPublic(_mapHandle, out var now) || now != _mapWindowRect))
-                throw new CommandError("stale_ref", "naksha banne ke baad window hili ya badli — naya 'map' lo, purane nishaan par click nahi karunga");
-            return b;
+            if (!st.Refs.TryGetValue(r, out item!))
+                throw Stale(handle, $"{r} is agent ke taaza naksha me nahi hai — naya 'map' lo");
+            mapRect = st.WindowRect; mapHandle = st.Handle; at = st.At;
+            st.Prints.TryGetValue(r, out print);
         }
+        if (handle != IntPtr.Zero && mapHandle != handle)
+            throw Stale(handle, $"{r} dusri window ke naksha ka hai — is window ka 'map' lo");
+        if (DateTime.UtcNow - at > MaxAge)
+            throw Stale(mapHandle, $"{r} ka naksha {(int)(DateTime.UtcNow - at).TotalSeconds}s purana hai — taaza naksha neeche hai, usse tap karo");
+        if (!Native.GetWindowRectPublic(mapHandle, out var now) || now != mapRect)
+            throw Stale(mapHandle, "naksha banne ke baad window hili ya badli — purane nishaan par click nahi karunga; taaza naksha neeche hai");
+        if (r.StartsWith("@w")) return new Checked(item.Bounds, item.Text, item.Kind, "win32-rect");
+        using var bmp = Native.PrintWindowBitmap(mapHandle)
+            ?? throw new CommandError("capture_failed", "jaanch ke liye window ki tasveer nahi bani — click nahi kiya");
+        var local = new Rectangle(item.Bounds.Left - now.Left, item.Bounds.Top - now.Top, item.Bounds.Width, item.Bounds.Height);
+        if (print != null && PrintDiff(print, Fingerprint(bmp, local)) < 18)
+            return new Checked(item.Bounds, item.Text, item.Kind, "pixels-same");
+        if (item.Kind == "icon?")
+            throw Stale(mapHandle, $"{r} ek icon jaisa nishaan tha aur wahan ab kuch aur dikh raha hai — click nahi kiya");
+        // Pixel badle (hover/rang): wahi jagah dobara padho.
+        var area = Rectangle.Intersect(new Rectangle(0, 0, bmp.Width, bmp.Height), Rectangle.Inflate(local, 6, 4));
+        string seen;
+        try
+        {
+            using var crop = bmp.Clone(area, bmp.PixelFormat);
+            seen = string.Join(" ", Ocr(crop, new Rectangle(now.Left + area.Left, now.Top + area.Top, area.Width, area.Height)).Select(i => i.Text));
+        }
+        catch (CommandError) { throw; }
+        catch (Exception e) { throw new CommandError("ocr_failed", $"jaanch ka OCR nahi chala ({e.Message}) — click nahi kiya"); }
+        var sim = OcrGrouping.Similarity(seen, item.Text);
+        if (sim >= 0.7) return new Checked(item.Bounds, item.Text, item.Kind, $"ocr-recheck {sim:0.00}");
+        throw Stale(mapHandle, $"{r} par ab \"{seen}\" dikh raha hai, naksha me \"{item.Text}\" tha — galat jagah click nahi karunga");
     }
+
+    private static CommandError Stale(IntPtr handle, string msg)
+    {
+        JsonObject? fresh = null;
+        if (handle != IntPtr.Zero)
+        {
+            try { fresh = new JsonObject { ["fresh_map"] = Map(handle) }; }
+            catch (CommandError e) { fresh = new JsonObject { ["fresh_map_error"] = e.Message }; }
+        }
+        return new CommandError("stale_ref", msg, fresh);
+    }
+
+    // 16x8 dhoosar chhaap: jagah wahi dikh rahi hai ya nahi.
+    public static byte[] Fingerprint(Bitmap bmp, Rectangle r)
+    {
+        var fp = new byte[128];
+        for (var j = 0; j < 8; j++)
+            for (var i = 0; i < 16; i++)
+            {
+                var x = Math.Clamp(r.Left + (int)((i + 0.5) * r.Width / 16.0), 0, bmp.Width - 1);
+                var y = Math.Clamp(r.Top + (int)((j + 0.5) * r.Height / 8.0), 0, bmp.Height - 1);
+                var c = bmp.GetPixel(x, y);
+                fp[j * 16 + i] = (byte)((c.R * 299 + c.G * 587 + c.B * 114) / 1000);
+            }
+        return fp;
+    }
+
+    public static double PrintDiff(byte[] a, byte[] b) =>
+        a.Length != b.Length ? 255 : a.Zip(b, (x, y) => Math.Abs(x - y)).Average();
 
     // ---------- Parat 1: Chromium accessibility jagana ----------
     [DllImport("user32.dll")] private static extern bool EnumChildWindows(IntPtr parent, EnumProc cb, IntPtr l);
@@ -109,11 +182,13 @@ public static class ScreenMap
         var sw = Stopwatch.StartNew();
         var items = new List<Item>();
         var sources = new List<string>();
+        var prints = new Dictionary<Rectangle, byte[]>();
 
         var w32 = Win32Children(handle).Where(i => i.Text.Length > 0 || i.Kind == "edit").ToList();
         if (w32.Count > 0) { items.AddRange(w32); sources.Add("win32"); }
 
         var same = false;
+        Native.GetWindowRectPublic(handle, out var origin);
         if (useOcr)
         {
             using var bmp = Native.PrintWindowBitmap(handle)
@@ -125,40 +200,43 @@ public static class ScreenMap
                 {
                     same = true;
                     items.AddRange(_lastItems.Where(i => i.Ref.StartsWith("@o")));
+                    prints = new Dictionary<Rectangle, byte[]>(_lastPrints);
                 }
             }
             if (!same)
             {
-                Native.GetWindowRectPublic(handle, out var origin);
                 var ocr = Ocr(bmp, origin);
-                lock (Gate) { _lastHash = hash; _lastHandle = handle; }
+                foreach (var it in ocr)
+                    prints[it.Bounds] = Fingerprint(bmp, new Rectangle(it.Bounds.Left - origin.Left, it.Bounds.Top - origin.Top, it.Bounds.Width, it.Bounds.Height));
+                lock (Gate) { _lastHash = hash; _lastHandle = handle; _lastItems = ocr; _lastPrints = prints; }
                 items.AddRange(ocr);
             }
             sources.Add("ocr");
         }
 
-        // Ref do: OCR wale @o, Win32 wale @w.
-        var refs = new Dictionary<string, Rectangle>();
+        // Ref do: OCR wale @o, Win32 wale @w. Is agent ke apne naksha me.
+        var refs = new Dictionary<string, Item>();
+        var refPrints = new Dictionary<string, byte[]>();
         var lines = new JsonArray();
         int o = 0, w = 0;
-        var final = new List<Item>();
         foreach (var it in items.OrderBy(i => i.Bounds.Top / 8).ThenBy(i => i.Bounds.Left))
         {
             var r = it.Ref.StartsWith("@w") ? "@w" + (++w) : "@o" + (++o);
-            refs[r] = it.Bounds;
+            refs[r] = it with { Ref = r };
+            if (prints.TryGetValue(it.Bounds, out var fp)) refPrints[r] = fp;
             var cx = it.Bounds.Left + it.Bounds.Width / 2;
             var cy = it.Bounds.Top + it.Bounds.Height / 2;
             var label = it.Text.Length > 80 ? it.Text[..80] + "…" : it.Text;
-            lines.Add($"{r} [{it.Kind}] \"{label}\" ({cx},{cy}) tap");
-            final.Add(it with { Ref = r });
+            lines.Add($"{r} [{it.Kind}] \"{label}\" ({cx},{cy}){(it.Kind == "icon?" ? "" : " tap")}");
         }
-        Native.GetWindowRectPublic(handle, out var wr);
+        var st = States.Current;
         lock (Gate)
         {
-            _refs = refs;
-            _lastItems = final;
-            _mapWindowRect = wr;
-            _mapHandle = handle;
+            st.Refs = refs;
+            st.Prints = refPrints;
+            st.WindowRect = origin;
+            st.Handle = handle;
+            st.At = DateTime.UtcNow;
         }
         return new JsonObject
         {
@@ -167,60 +245,74 @@ public static class ScreenMap
             ["unchanged"] = same,
             ["lines"] = lines,
             ["count"] = lines.Count,
+            ["window_rect"] = $"{origin.X},{origin.Y} {origin.Width}x{origin.Height}",
             ["ms"] = sw.ElapsedMilliseconds,
-            ["note"] = "@o/@w ref se tap karo (agent cursor, posted click). [box] = pass me alag rang ka dabba (button/field ho sakta hai) — andaaza hai, pakka nahi.",
+            ["note"] = "@o/@w ref se tap karo — tap se pehle PC jagah dobara jaanchta hai (window hili/naksha purana/text badla to taaza naksha ke saath error). [box] = dabba (button/field) ka andaaza; [icon?] = icon jaisa nishaan, tap nahi.",
         };
     }
 
+    // Poori window: chhota text 2x bada, gehri theme par ulte rang ka doosra
+    // pass (OCR halke rang par gehra text behtar padhta hai), dono jode.
     private static List<Item> Ocr(Bitmap bmp, Rectangle origin)
     {
         var engine = OcrEngine.TryCreateFromUserProfileLanguages()
             ?? OcrEngine.TryCreateFromLanguage(new Windows.Globalization.Language("en-US"))
             ?? throw new CommandError("ocr_unavailable", "Windows OCR bhasha pack nahi mila — Settings → Time & language → Language me English jodo");
-        // OCR ki seema se bada ho to chhota karo; chhote text ke liye 2x bada.
+        var bg = DominantColor(bmp);
+        var dark = (bg.R * 299 + bg.G * 587 + bg.B * 114) / 1000 < 110;
+        var first = OcrPass(engine, bmp, origin, bg, invert: dark);
+        var second = OcrPass(engine, bmp, origin, bg, invert: !dark);
+        var merged = OcrGrouping.Merge(first, second);
+        return merged.Select(g => new Item("@o", g.Kind, g.Text, g.Box)).ToList();
+    }
+
+    private static List<OcrGrouping.Group> OcrPass(OcrEngine engine, Bitmap bmp, Rectangle origin, Color bg, bool invert)
+    {
         var scale = 1.0;
         var max = (double)OcrEngine.MaxImageDimension;
-        if (bmp.Width < 900) scale = 2.0;
+        if (bmp.Width < 1400) scale = 2.0;
         if (bmp.Width * scale > max || bmp.Height * scale > max)
             scale = Math.Min(max / bmp.Width, max / bmp.Height);
-        using var work = scale == 1.0 ? (Bitmap)bmp.Clone() : new Bitmap(bmp, (int)(bmp.Width * scale), (int)(bmp.Height * scale));
+        using var work = new Bitmap(Math.Max(1, (int)(bmp.Width * scale)), Math.Max(1, (int)(bmp.Height * scale)));
+        using (var g = Graphics.FromImage(work))
+        {
+            g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+            if (invert)
+            {
+                using var attrs = new ImageAttributes();
+                attrs.SetColorMatrix(new ColorMatrix(new[]
+                {
+                    new float[] { -0.299f, -0.299f, -0.299f, 0, 0 },
+                    new float[] { -0.587f, -0.587f, -0.587f, 0, 0 },
+                    new float[] { -0.114f, -0.114f, -0.114f, 0, 0 },
+                    new float[] { 0, 0, 0, 1, 0 },
+                    new float[] { 1, 1, 1, 0, 1 },
+                }));
+                g.DrawImage(bmp, new Rectangle(0, 0, work.Width, work.Height), 0, 0, bmp.Width, bmp.Height, GraphicsUnit.Pixel, attrs);
+            }
+            else g.DrawImage(bmp, 0, 0, work.Width, work.Height);
+        }
         var result = Task.Run(async () =>
         {
             var soft = await ToSoftwareBitmap(work);
             return await engine.RecognizeAsync(soft);
         }).GetAwaiter().GetResult();
-        var bg = DominantColor(bmp);
-        var items = new List<Item>();
+        var groups = new List<OcrGrouping.Group>();
         foreach (var line in result.Lines)
         {
             if (line.Words.Count == 0) continue;
-            // Ek line me bade khaali gap = alag-alag cheezein (jaise "File  Edit  View").
-            var groups = new List<List<OcrWord>> { new() };
-            OcrWord? prev = null;
-            foreach (var word in line.Words)
+            var words = line.Words.Select(word =>
             {
-                if (prev != null)
-                {
-                    var gap = word.BoundingRect.X - (prev.BoundingRect.X + prev.BoundingRect.Width);
-                    if (gap > prev.BoundingRect.Height * 1.6) groups.Add(new());
-                }
-                groups[^1].Add(word);
-                prev = word;
-            }
-            foreach (var g in groups)
-            {
-                var l = g.Min(x => x.BoundingRect.X); var t = g.Min(x => x.BoundingRect.Y);
-                var r = g.Max(x => x.BoundingRect.X + x.BoundingRect.Width);
-                var b = g.Max(x => x.BoundingRect.Y + x.BoundingRect.Height);
+                var r = word.BoundingRect;
                 var rect = Rectangle.FromLTRB(
-                    origin.Left + (int)(l / scale), origin.Top + (int)(t / scale),
-                    origin.Left + (int)Math.Ceiling(r / scale), origin.Top + (int)Math.Ceiling(b / scale));
+                    origin.Left + (int)(r.X / scale), origin.Top + (int)(r.Y / scale),
+                    origin.Left + (int)Math.Ceiling((r.X + r.Width) / scale), origin.Top + (int)Math.Ceiling((r.Y + r.Height) / scale));
                 var local = new Rectangle(rect.Left - origin.Left, rect.Top - origin.Top, rect.Width, rect.Height);
-                var kind = LooksBoxed(bmp, local, bg) ? "box" : "text";
-                items.Add(new Item("@o", kind, string.Join(" ", g.Select(x => x.Text)), rect));
-            }
+                return new OcrGrouping.Word(word.Text, rect, LooksBoxed(bmp, local, bg));
+            }).ToList();
+            groups.AddRange(OcrGrouping.GroupLine(words));
         }
-        return items;
+        return groups;
     }
 
     private static async Task<SoftwareBitmap> ToSoftwareBitmap(Bitmap bmp)

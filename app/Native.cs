@@ -167,6 +167,42 @@ public static class Native
 
     public sealed record WindowInfo(IntPtr Handle, string Title, string Process, uint Pid);
 
+    [DllImport("user32.dll")] private static extern bool EnumChildWindows(IntPtr parent, EnumWindowsProc cb, IntPtr l);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr h, StringBuilder sb, int max);
+
+    public static string ClassOf(IntPtr h)
+    {
+        var sb = new StringBuilder(256);
+        GetClassName(h, sb, sb.Capacity);
+        return sb.ToString();
+    }
+
+    public static List<IntPtr> ChildWindows(IntPtr parent, string className)
+    {
+        var list = new List<IntPtr>();
+        EnumChildWindows(parent, (h, _) =>
+        {
+            if (ClassOf(h).Equals(className, StringComparison.Ordinal)) list.Add(h);
+            return true;
+        }, IntPtr.Zero);
+        return list;
+    }
+
+    // Editor jaisi child window: Edit, RichEdit (Notepad: RichEditD2DPT), Scintilla.
+    public static List<IntPtr> EditorChildren(IntPtr parent)
+    {
+        var list = new List<IntPtr>();
+        EnumChildWindows(parent, (h, _) =>
+        {
+            var c = ClassOf(h);
+            if (IsWindowVisible(h) && (c == "Edit" || c.StartsWith("RichEdit", StringComparison.OrdinalIgnoreCase)
+                || c.StartsWith("RICHEDIT", StringComparison.Ordinal) || c == "Scintilla"))
+                list.Add(h);
+            return true;
+        }, IntPtr.Zero);
+        return list;
+    }
+
     public static List<WindowInfo> VisibleWindows()
     {
         var list = new List<WindowInfo>();
@@ -213,11 +249,6 @@ public static class Guard
         process.Equals("consent", StringComparison.OrdinalIgnoreCase);
 }
 
-public sealed class CommandError : Exception
-{
-    public string Code { get; }
-    public CommandError(string code, string message) : base(message) => Code = code;
-}
 
 // Background click: asli cursor hilaye bina, window ko seedha sandesh
 // (PostMessage). Saade Win32 app maante hain. Chromium/Electron (Chrome,
@@ -274,44 +305,140 @@ public static class BackgroundInput
     }
 }
 
-// Background me app kholna — aur agar app phir bhi saamne aa jaye to use
-// peeche bhej kar malik ki window wapas. Nateeja imaandaar: kya hua wahi.
+// Background me app/file kholna — focus ek pal bhi na chhine.
+// v0.6: file path Explorer (ShellExecute) ke raaste nahi kholte: Explorer naye
+// app ko "saamne aane ki chhoot" deta tha (asli PC par Notepad saamne kooda).
+// Ab association padh kar seedha CreateProcess(SW_SHOWNOACTIVATE). Phir bhi
+// koi app saamne aaye to 40 ms ke andar malik ki window wapas, nayi window
+// peeche (minimize nahi — taaki background me padhi ja sake). Nateeja imaandaar.
 public static class QuietLaunch
 {
-    [System.Runtime.InteropServices.DllImport("user32.dll")]
-    private static extern bool ShowWindow(IntPtr hWnd, int cmd);
+    public sealed record Result(bool StayedBack, bool Stolen, long StolenMs, bool Restored, IntPtr NewWindow, string Method);
 
-    public static (bool StayedBack, bool Restored, IntPtr NewWindow) Launch(string target)
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct StartupInfo
+    {
+        public int cb; public string? lpReserved, lpDesktop, lpTitle;
+        public int dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags;
+        public short wShowWindow, cbReserved2; public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ProcessInformation { public IntPtr hProcess, hThread; public int dwProcessId, dwThreadId; }
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CreateProcess(string? app, System.Text.StringBuilder cmd, IntPtr pa, IntPtr ta,
+        bool inherit, uint flags, IntPtr env, string? dir, ref StartupInfo si, out ProcessInformation pi);
+    [DllImport("kernel32.dll")] private static extern bool CloseHandle(IntPtr h);
+    [DllImport("shlwapi.dll", CharSet = CharSet.Unicode)]
+    private static extern uint AssocQueryString(uint flags, uint str, string assoc, string? extra, System.Text.StringBuilder? outp, ref uint len);
+    [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint f);
+
+    // Exe + arguments: exe seedha; file ho to uske association ka command.
+    public static (string? Exe, string Args) Resolve(string target)
+    {
+        var t = target.Trim().Trim('"');
+        var ext = Path.GetExtension(t).ToLowerInvariant();
+        if (ext is ".exe" or ".com") return (t, "");
+        if (!File.Exists(t))
+        {
+            // Naam (notepad, calc): PATH me exe ho to wahi.
+            var exe = t.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? t : t + ".exe";
+            foreach (var dir in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(';'))
+            {
+                try { var full = Path.Combine(dir.Trim(), exe); if (File.Exists(full)) return (full, ""); } catch { }
+            }
+            return (null, "");
+        }
+        uint len = 1024;
+        var sb = new System.Text.StringBuilder((int)len);
+        // ASSOCF_NOTRUNCATE=0x20, ASSOCSTR_COMMAND=1
+        if (AssocQueryString(0x20, 1, ext, "open", sb, ref len) != 0) return (null, "");
+        var cmd = sb.ToString();
+        string exePath, rest;
+        if (cmd.StartsWith("\""))
+        {
+            var end = cmd.IndexOf('"', 1);
+            exePath = cmd[1..end]; rest = cmd[(end + 1)..];
+        }
+        else
+        {
+            var sp = cmd.IndexOf(' ');
+            exePath = sp < 0 ? cmd : cmd[..sp]; rest = sp < 0 ? "" : cmd[sp..];
+        }
+        exePath = Environment.ExpandEnvironmentVariables(exePath);
+        if (!File.Exists(exePath)) return (null, ""); // packaged/DelegateExecute: seedha nahi
+        rest = rest.Contains("%1") ? rest.Replace("%1", t) : rest + $" \"{t}\"";
+        rest = System.Text.RegularExpressions.Regex.Replace(rest, "%[\\*2-9lLiI]", "").Trim();
+        return (exePath, rest);
+    }
+
+    private static bool StartNoActivate(string exe, string args)
+    {
+        var si = new StartupInfo { cb = Marshal.SizeOf<StartupInfo>(), dwFlags = 0x1, wShowWindow = 4 }; // STARTF_USESHOWWINDOW, SW_SHOWNOACTIVATE
+        var cmd = new System.Text.StringBuilder($"\"{exe}\" {args}");
+        if (!CreateProcess(null, cmd, IntPtr.Zero, IntPtr.Zero, false, 0, IntPtr.Zero, null, ref si, out var pi))
+            return false;
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+        return true;
+    }
+
+    public static Result Launch(string target)
     {
         var before = Native.GetForegroundWindow();
         var known = Native.VisibleWindows().Select(w => w.Handle).ToHashSet();
-        if (!Native.ShellOpenNoActivate(target, showCmd: 7)) // SW_SHOWMINNOACTIVE
-            throw new CommandError("open_failed", $"\"{target}\" nahi khula");
+        var (exe, exeArgs) = Resolve(target);
+        string method;
+        if (exe != null && StartNoActivate(exe, exeArgs)) method = "createprocess-noactivate";
+        else if (Native.ShellOpenNoActivate(target, showCmd: 4)) method = "shell-noactivate";
+        else throw new CommandError("open_failed", $"\"{target}\" nahi khula");
+
         IntPtr fresh = IntPtr.Zero;
+        var stolen = false;
+        long stolenMs = 0;
         var restored = false;
         var sw = System.Diagnostics.Stopwatch.StartNew();
-        while (sw.ElapsedMilliseconds < 4000)
+        long stolenAt = -1;
+        while (sw.ElapsedMilliseconds < 5000)
         {
-            Thread.Sleep(150);
-            fresh = Native.VisibleWindows().Select(w => w.Handle)
-                .FirstOrDefault(h => !known.Contains(h));
             var fg = Native.GetForegroundWindow();
-            if (fg != before && before != IntPtr.Zero && fg != IntPtr.Zero && !known.Contains(fg))
+            if (before != IntPtr.Zero && fg != before && fg != IntPtr.Zero)
             {
-                // Nayi window ne focus chheena: use minimize karo — Windows
-                // pichli (malik ki) window ko wapas active karta hai.
-                ShowWindow(fg, 7); // SW_SHOWMINNOACTIVE
-                Thread.Sleep(120);
-                if (Native.GetForegroundWindow() != before) ShowWindow(fg, 6); // SW_MINIMIZE
-                Thread.Sleep(150);
-                restored = Native.GetForegroundWindow() == before;
-                fresh = fg;
-                break;
+                // Kisi ne focus liya. Naya window ho (ya malik ne khud badla?) —
+                // sirf nayi window par hi haath; malik ki apni chaal nahi rokte.
+                if (!known.Contains(fg))
+                {
+                    if (stolenAt < 0) stolenAt = sw.ElapsedMilliseconds;
+                    stolen = true;
+                    fresh = fg;
+                    SetWindowPos(fg, new IntPtr(1), 0, 0, 0, 0, 0x0013); // HWND_BOTTOM, NOSIZE|NOMOVE|NOACTIVATE
+                    restored = FocusGuard.Restore(before);
+                    if (restored) stolenMs += sw.ElapsedMilliseconds - stolenAt;
+                    stolenAt = -1;
+                }
+                else break; // malik ne khud dusri window li — usme dakhal nahi
             }
-            if (fresh != IntPtr.Zero && sw.ElapsedMilliseconds > 1500) break;
+            if (fresh == IntPtr.Zero)
+                fresh = Native.VisibleWindows().Select(w => w.Handle).FirstOrDefault(h => !known.Contains(h));
+            // Nayi window aa gayi aur 1.5 s tak shaant: bas.
+            if (fresh != IntPtr.Zero && sw.ElapsedMilliseconds > 1500 && !stolen) break;
+            if (stolen && restored && sw.ElapsedMilliseconds > 2500) break;
+            Thread.Sleep(40);
         }
         var stayed = Native.GetForegroundWindow() == before;
-        return (stayed, restored, fresh);
+        return new Result(stayed, stolen, stolenMs, stolen && stayed, fresh, method);
+    }
+}
+
+// Tile: window ko jagah par, bina activate kiye.
+public static class WindowPlacer
+{
+    [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint f);
+    [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr h, int cmd);
+    [DllImport("user32.dll")] private static extern bool IsZoomed(IntPtr h);
+
+    public static void Place(IntPtr h, System.Drawing.Rectangle r)
+    {
+        if (Native.IsIconic(h) || IsZoomed(h)) ShowWindow(h, 4); // SW_SHOWNOACTIVATE (restore)
+        SetWindowPos(h, IntPtr.Zero, r.X, r.Y, r.Width, r.Height, 0x0014); // NOZORDER|NOACTIVATE
     }
 }
 
@@ -328,6 +455,30 @@ public static class FocusGuard
     private static extern uint GetCurrentThreadId();
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern bool BringWindowToTop(IntPtr hWnd);
+
+    // Window saamne lao aur JAANCHO ki sach me aayi (900 ms tak). Jhootha
+    // "saamne aa gayi" kabhi nahi.
+    public static bool Bring(IntPtr target, int timeoutMs = 900)
+    {
+        if (target == IntPtr.Zero) return false;
+        if (Native.IsIconic(target)) ShowWindow(target, 9); // SW_RESTORE
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (true)
+        {
+            if (Native.GetForegroundWindow() == target) return true;
+            Restore(target);
+            if (Native.GetForegroundWindow() == target)
+            {
+                Thread.Sleep(120); // kuch app (aur malik) turant wapas le lete hain
+                if (Native.GetForegroundWindow() == target) return true;
+            }
+            if (sw.ElapsedMilliseconds > timeoutMs) return false;
+            Thread.Sleep(80);
+        }
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr hWnd, int cmd);
 
     public static bool Restore(IntPtr previous)
     {

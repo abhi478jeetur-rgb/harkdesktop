@@ -3,13 +3,44 @@ name: Build HarkDesktop (Windows)
 on:
   push:
     tags: ["v*"]
+    branches: ["main", "fix/**"]
+  pull_request:
   workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
+  tests:
+    # Windows se aazaad hissa: unit test + relay tukda-girna simulation
+    # (asli helper + asli PC transport code + 1,369 B par jawab girane wala relay, 5 agent).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Unit test (Core)
+        run: dotnet test tests/Core.Tests -c Release --logger "console;verbosity=normal"
+      - name: FakePc build
+        run: dotnet build tests/FakePc -c Release -o fakepc
+      - name: Relay chunk-drop + 5 agent parallel simulation
+        run: |
+          pip install aiohttp==3.11.18
+          python tests/sim/run_sim.py --fakepc fakepc/FakePc.dll --drop 0.5 --port 8787 > sim-pc.json; cat sim-pc.json
+          python tests/sim/run_sim.py --fakepc fakepc/FakePc.dll --drop 0.8 --port 8788 > sim-pc-80.json; cat sim-pc-80.json
+          python tests/sim/run_sim.py --fakepc fakepc/FakePc.dll --relay-pieces --port 8789 > sim-relay.json; cat sim-relay.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sim-report
+          path: sim-*.json
+
   build:
+    needs: tests
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -61,4 +92,4 @@ jobs:
         run: |
           gh release create $env:GITHUB_REF_NAME HarkDesktop-win-x64.zip HarkDesktop-win-x64.zip.sha256 selftest.json `
             --title "HarkDesktop $env:GITHUB_REF_NAME" `
-            --notes "Windows tray app: zip kholo, HarkDesktop.exe chalao, screen par dikha 6-ank jodi-code agent ko batao (Copy button bhi hai). NAYA v0.4: panel se ek-click Update, agent ka apna insaan-jaisa cursor (aapka cursor nahi hilta), panel par Haan/Na ijazat + 10 min lease, sirf-dekhna mode, tukdon me screenshot, outcome pakka (duplicate-rok), file aana-jaana resume ke saath, selftest. v0.3: Hark Live panel (abhi kya, kahaan, kya nahi, aage ki soch, tools) aur kaam wali window ke chaaron taraf chalti neeli roshni. Agent kaam kare to screen kinaare neela glow, click/type par gol nishaan, floating button se ek click me Pause. Background chaal: naam di window par bina focus/cursor chhine kaam. PowerShell ijazat default band hai. SmartScreen chetaavni aaye to More info -> Run anyway (app abhi unsigned hai). Poora setup guide repo ki SKILL.md me hai."
+            --notes "v0.6: relay ka bada jawab ab gine hue tukdon me (har tukde ka sha256, gira tukda hi dobara) — screenshot/screen/shell kabhi beech me nahi toot-te; 5 agent saath (har agent ka apna panel hissa, apni lease, saajha board, malik ek agent ko rok sake); focus/type jaanch ke saath; OCR ref tap se pehle dobara jaanch; UWP andar ka app; khidki sajana; poore desktop ki tasveer. Windows tray app: zip kholo, HarkDesktop.exe chalao, screen par dikha 6-ank jodi-code agent ko batao (Copy button bhi hai). NAYA v0.4: panel se ek-click Update, agent ka apna insaan-jaisa cursor (aapka cursor nahi hilta), panel par Haan/Na ijazat + 10 min lease, sirf-dekhna mode, tukdon me screenshot, outcome pakka (duplicate-rok), file aana-jaana resume ke saath, selftest. v0.3: Hark Live panel (abhi kya, kahaan, kya nahi, aage ki soch, tools) aur kaam wali window ke chaaron taraf chalti neeli roshni. Agent kaam kare to screen kinaare neela glow, click/type par gol nishaan, floating button se ek click me Pause. Background chaal: naam di window par bina focus/cursor chhine kaam. PowerShell ijazat default band hai. SmartScreen chetaavni aaye to More info -> Run anyway (app abhi unsigned hai). Poora setup guide repo ki SKILL.md me hai."

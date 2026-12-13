@@ -15,7 +15,12 @@ public sealed class TrayApp : ApplicationContext
     private readonly MainForm _form;
     private readonly GlowForm _glow = new();
     private readonly WindowGlow _winGlow = new();
-    private readonly GhostCursor _ghost = new();
+    private readonly Dictionary<string, GhostCursor> _ghosts = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, AgentBadge> _badges = new(StringComparer.OrdinalIgnoreCase);
+    private readonly CursorHint _hint = new();
+    private FullscreenPill? _fsPill;
+    private TakeoverHook? _takeover;
+    private readonly System.Windows.Forms.Timer _agentTimer = new() { Interval = 300 };
     private SelfUpdater.Release? _pendingRelease;
     private readonly ActivityPanel _panel;
     private readonly MarkerPool _markers = new();
@@ -87,17 +92,94 @@ public sealed class TrayApp : ApplicationContext
             onCommandEnd: OnCommandEnd,
             onMarker: (x, y, typing) => _ui.Post(_ => _markers.Show(x, y, typing), null));
         // Agent cursor: UI thread par chalta hai, command tab tak rukta hai.
-        handler.OnGlide = (p, w) => _ui.Send(_ => { _ghost.GlideTo(p, w); _ghost.Press(); }, null);
+        // Har agent ka apna cursor (apne rang + naam ke saath).
+        handler.OnGlide = (p, w) =>
+        {
+            var agent = Agents.Current;
+            _ui.Send(_ => { var gc = GhostFor(agent); gc.GlideTo(p, w); gc.Press(); }, null);
+        };
         handler.OnNotify = (text, bad) => _ui.Post(_ =>
             _icon.ShowBalloonTip(5000, bad ? "HarkDesktop — agent atka" : "HarkDesktop", text,
                 bad ? ToolTipIcon.Warning : ToolTipIcon.Info), null);
         _ = CheckUpdateQuiet();
+        // Malik ka haath sabse upar: agent ki khidki par malik ka asli click = us agent ki Pause.
+        _takeover = new TakeoverHook(agent => _ui.Post(_ =>
+            _icon.ShowBalloonTip(4000, "HarkDesktop — control aapka",
+                $"\"{agent}\" ruk gaya (aapne uski khidki par click kiya). Panel ya khidki ke upar \"Chalao\" se wapas.",
+                ToolTipIcon.Info), null));
+        _fsPill = new FullscreenPill(TogglePause);
+        Own(_panel); Own(_floating); Own(_hint); Own(_fsPill); Own(_glow); Own(_winGlow);
+        _agentTimer.Tick += (_, _) => UpdateAgentOverlays();
+        _agentTimer.Start();
         _relay = new RelayClient(cfg, handler, OnState);
         _relay.Start();
         ApplyAutoStart();
         RefreshVisuals();
         if (_cfg.FloatVisible) _floating.ShowAt(FloatHome());
         if (!cfg.Paired) ShowForm();
+    }
+
+    // HarkDesktop ki apni khidkiyaan: agent inhe kabhi click/type nahi karta.
+    private static void Own(Form f)
+    {
+        void Add() { lock (CommandHandler.OwnWindows) CommandHandler.OwnWindows.Add(f.Handle); }
+        if (f.IsHandleCreated) Add(); else f.HandleCreated += (_, _) => Add();
+    }
+
+    private GhostCursor GhostFor(string agent)
+    {
+        if (!_ghosts.TryGetValue(agent, out var g))
+        {
+            _ghosts[agent] = g = new GhostCursor(agent);
+            Own(g);
+        }
+        return g;
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(Point p);
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr h, uint flags);
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr h);
+
+    // Har 300 ms (halka): agent badge khidki ke upar, cursor ke paas sanket,
+    // full screen me upar goli. Koi agent nahi to sab chhupa.
+    private void UpdateAgentOverlays()
+    {
+        try
+        {
+            var recent = Agents.Active(1);
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var a in recent)
+            {
+                var h = (IntPtr)a.TargetHandle;
+                if (h == IntPtr.Zero || !IsWindowVisible(h) || Native.IsIconic(h) || CommandHandler.IsOwnWindow(h)) continue;
+                if (!Native.GetWindowRectPublic(h, out var r) || r.Width < 60) continue;
+                if (!_badges.TryGetValue(a.Name, out var badge))
+                {
+                    _badges[a.Name] = badge = new AgentBadge(a.Name);
+                    Own(badge);
+                }
+                badge.Place(r, a.Paused, a.Doing);
+                seen.Add(a.Name);
+            }
+            foreach (var (name, badge) in _badges)
+                if (!seen.Contains(name) && badge.Visible) badge.Hide();
+
+            var cur = Cursor.Position;
+            var top = GetAncestor(WindowFromPoint(cur), 2);
+            var holder = top == IntPtr.Zero || CommandHandler.IsOwnWindow(top) ? null : WindowLeases.Holder((long)top);
+            if (holder != null && !Agents.IsPaused(holder)) _hint.ShowFor(holder, cur);
+            else _hint.HideHint();
+
+            var fg = Native.GetForegroundWindow();
+            var working = recent.Count > 0 && (Working || recent.Any(a => a.Paused));
+            if (working && fg != IntPtr.Zero && !CommandHandler.IsOwnWindow(fg) && Native.GetWindowRectPublic(fg, out var fr))
+            {
+                var scr = Screen.FromHandle(fg).Bounds;
+                if (fr.Contains(scr)) { _fsPill!.ShowOn(scr, recent.Count, _paused); return; }
+            }
+            if (_fsPill!.Visible) _fsPill.Hide();
+        }
+        catch (Exception e) { Log.Write($"agent overlay: {e.Message}"); }
     }
 
     public bool Paused => _paused;

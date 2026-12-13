@@ -8,7 +8,7 @@ namespace HarkDesktop;
 // PC ki pehchan aur setting: %AppData%\HarkDesktop\config.json
 // Secret DPAPI se bandha rehta hai (sirf isi Windows user ke liye khulta hai),
 // saaf roop me kabhi file me nahi jata.
-public sealed class Config
+public sealed class Config : IRelayIdentity
 {
     public string DeviceId { get; set; } = "";
     public string SecretProtected { get; set; } = ""; // DPAPI base64
@@ -96,24 +96,5 @@ public sealed class Config
         Paired = false;
         Secret = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
         Save();
-    }
-}
-
-public static class Log
-{
-    private static readonly object Gate = new();
-
-    public static void Write(string message)
-    {
-        try
-        {
-            lock (Gate)
-            {
-                Directory.CreateDirectory(Config.Dir);
-                File.AppendAllText(Config.LogPath,
-                    $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {message}{Environment.NewLine}");
-            }
-        }
-        catch { /* log fail ho to app na ruke */ }
     }
 }

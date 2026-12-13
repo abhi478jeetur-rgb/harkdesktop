@@ -615,14 +615,24 @@ public sealed class WindowGlow : LayeredForm
 public sealed class GhostCursor : LayeredForm
 {
     private const int Box = 34;
+    // Har agent ka apna cursor: apne rang ka teer + naam ki chhoti goli,
+    // malik ke cursor se alag pehchaan.
+    private readonly string _agent;
+    private int _labelW;
     private Point _pos = new(-1, -1);
     private readonly System.Windows.Forms.Timer _hide = new() { Interval = 2500 };
     private readonly Random _rng = new();
     private Bitmap? _arrow;
 
-    public GhostCursor() : base(clickThrough: true)
+    public GhostCursor(string agent = "") : base(clickThrough: true)
     {
-        Size = new Size(Box, Box);
+        _agent = agent;
+        if (agent.Length > 0)
+        {
+            using var f = new Font("Segoe UI Semibold", 8f);
+            _labelW = TextRenderer.MeasureText(agent, f).Width + 14;
+        }
+        Size = new Size(Box + _labelW, Box);
         _hide.Tick += (_, _) => { _hide.Stop(); Hide(); };
     }
 
@@ -664,7 +674,7 @@ public sealed class GhostCursor : LayeredForm
     private void Draw(float scale)
     {
         _arrow?.Dispose();
-        _arrow = new Bitmap(Box, Box, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+        _arrow = new Bitmap(Box + _labelW, Box, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
         using (var g = Graphics.FromImage(_arrow))
         {
             g.SmoothingMode = SmoothingMode.AntiAlias;
@@ -680,10 +690,23 @@ public sealed class GhostCursor : LayeredForm
             g.TranslateTransform(1.5f, 1.5f);
             g.FillPolygon(shadow, pts);
             g.TranslateTransform(-1.5f, -1.5f);
-            using var fill = new SolidBrush(Theme.Accent);
+            var col = _agent.Length > 0 ? Theme.AgentColor(_agent) : Theme.Accent;
+            using var fill = new SolidBrush(col);
             g.FillPolygon(fill, pts);
             using var pen = new Pen(Color.White, 1.6f) { LineJoin = LineJoin.Round };
             g.DrawPolygon(pen, pts);
+            if (_labelW > 0)
+            {
+                g.ResetTransform();
+                var r = new Rectangle(Box - 6, 14, _labelW - 2, 16);
+                using var lp = Theme.Rounded(r, 8);
+                using var lb = new SolidBrush(col);
+                g.FillPath(lb, lp);
+                using var lf = new Font("Segoe UI Semibold", 8f);
+                using var tb = new SolidBrush(Theme.OnFill(col));
+                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                g.DrawString(_agent, lf, tb, r.Left + 6, r.Top + 1);
+            }
         }
         Render(_arrow, 255, premultiplied: true);
     }

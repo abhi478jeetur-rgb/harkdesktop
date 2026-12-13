@@ -14,6 +14,7 @@ public sealed class ScreenReader : IDisposable
 {
     private readonly UIA3Automation _automation = new();
     private Dictionary<string, AutomationElement> _refs = new();
+    private IntPtr _refsHandle;
     private List<string> _lastLines = new();
     private string _lastWindowKey = "";
 
@@ -85,6 +86,53 @@ public sealed class ScreenReader : IDisposable
 
         var lines = new List<string>();
         var refs = new Dictionary<string, AutomationElement>();
+        Walk(root, background, lines, refs);
+
+        // UWP (Calculator, Settings...): ApplicationFrameHost sirf frame deta
+        // hai; asal app andar ki CoreWindow me hai — use alag se padho.
+        if (TreeHeuristics.IsTiny(lines, title))
+        {
+            foreach (var inner in Native.ChildWindows(handle, "Windows.UI.Core.CoreWindow"))
+            {
+                try
+                {
+                    var innerRoot = _automation.FromHandle(inner);
+                    Walk(innerRoot, background, lines, refs);
+                    var (_, innerProc) = Native.WindowProcess(inner);
+                    if (innerProc.Length > 0 && !innerProc.Equals(process, StringComparison.OrdinalIgnoreCase))
+                        process = innerProc + " (UWP)";
+                }
+                catch { /* suspended UWP: OCR fallback upar se */ }
+            }
+        }
+
+        // Khaali Notepad/editor: document ka naam khaali hota hai aur kabhi
+        // dhache me nahi aata. Win32 editor child se pakka editor ref do.
+        if (!TreeHeuristics.HasEditor(lines))
+        {
+            foreach (var ed in Native.EditorChildren(handle).Take(2))
+            {
+                try
+                {
+                    var el = _automation.FromHandle(ed);
+                    var refName = "@e" + (refs.Count + 1);
+                    refs[refName] = el;
+                    var value = ReadValue(el) ?? "";
+                    var shown = value.Length == 0 ? "(khaali editor)" : value.Length > 60 ? value[..60] + "…" : value;
+                    lines.Add($"{refName} [document] \"{shown}\" type");
+                }
+                catch { }
+            }
+        }
+        lock (_gate) { _refs = refs; _refsHandle = handle; }
+        return new Snapshot(handle, title, process, pid, lines, refs);
+    }
+
+    private readonly object _gate = new();
+
+    private static void Walk(AutomationElement root, bool background, List<string> lines,
+        Dictionary<string, AutomationElement> refs)
+    {
         var visited = 0;
         var queue = new Queue<(AutomationElement El, int Depth)>();
         queue.Enqueue((root, 0));
@@ -107,8 +155,55 @@ public sealed class ScreenReader : IDisposable
             }
             catch { /* stale element: chhod do */ }
         }
-        _refs = refs;
-        return new Snapshot(handle, title, process, pid, lines, refs);
+    }
+
+    // Element ka likha text padho (Value, warna Text pattern). Password kabhi nahi.
+    public static string? ReadValue(AutomationElement el)
+    {
+        try
+        {
+            if (el.Properties.IsPassword.ValueOrDefault) return null;
+            var v = el.Patterns.Value.PatternOrDefault;
+            if (v != null) return v.Value.ValueOrDefault ?? "";
+            var t = el.Patterns.Text.PatternOrDefault;
+            if (t != null) return t.DocumentRange.GetText(100000) ?? "";
+        }
+        catch { }
+        return null;
+    }
+
+    // Keyboard type ke baad: window ke focused element ka text.
+    public string? FocusedText(IntPtr handle)
+    {
+        try
+        {
+            var f = _automation.FocusedElement();
+            if (f == null) return null;
+            uint pid = 0;
+            try { pid = (uint)f.Properties.ProcessId.ValueOrDefault; } catch { }
+            var (fpid, _) = Native.WindowProcess(handle);
+            if (pid != 0 && pid != fpid) return null;
+            return ReadValue(f);
+        }
+        catch { return null; }
+    }
+
+    // Ref ke bina type: window me ek hi likhne layak editor ho to wahi.
+    public AutomationElement? SingleEditor(Snapshot snap)
+    {
+        var eds = snap.Refs.Values.Where(e =>
+        {
+            try
+            {
+                var ct = e.ControlType;
+                if (ct != ControlType.Edit && ct != ControlType.Document) return false;
+                if (e.Properties.IsPassword.ValueOrDefault) return false;
+                var v = e.Patterns.Value.PatternOrDefault;
+                return v != null && !v.IsReadOnly.ValueOrDefault;
+            }
+            catch { return false; }
+        }).ToList();
+        return eds.Count == 1 ? eds[0] : null;
     }
 
     private static string? Describe(AutomationElement el, bool background)
@@ -194,10 +289,22 @@ public sealed class ScreenReader : IDisposable
         return i > 0 ? line[(i + 1)..] : line;
     }
 
-    public AutomationElement ResolveRef(string refName)
+    // Ref sirf ISI agent ki pichli screen ka, aur ISI window ka. Window badli
+    // ho to saaf error — dusri window ke element par click kabhi nahi.
+    public AutomationElement ResolveRef(string refName, IntPtr expectHandle = default)
     {
         var key = refName.StartsWith("@") ? refName : "@" + refName;
-        if (_refs.TryGetValue(key, out var el)) return el;
+        lock (_gate)
+        {
+            if (expectHandle != IntPtr.Zero && _refsHandle != IntPtr.Zero && _refsHandle != expectHandle)
+                throw new CommandError("stale_ref",
+                    $"{key} dusri window ki screen ka hai — is window ki screen padho, phir taaza ref do");
+            if (_refs.TryGetValue(key, out var el))
+            {
+                try { _ = el.BoundingRectangle; return el; }
+                catch { throw new CommandError("stale_ref", $"{key} ab screen par nahi raha — screen dobara padho"); }
+            }
+        }
         throw new CommandError("ref_not_found",
             $"{key} is screen par nahi hai — pehle screen padho, phir taaza ref se tap karo");
     }
