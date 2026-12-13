@@ -278,7 +278,8 @@ public sealed class CommandHandler : ICommandExecutor
             "verified-focus", "verified-type", "ocr-verify", "uwp-inner", "tile", "desktop-shot",
             "window-lock", "virtual-input", "foreground-guard", "popup-alerts",
             "direct-route", "fast-screenshot", "hybrid-route", "notify",
-            "dark-glass-panel", "agent-border", "stop-button", "task-list", "direct-tcp"),
+            "dark-glass-panel", "agent-border", "stop-button", "task-list", "direct-tcp",
+            "glass-panel-v2", "panel-scroll", "direct-fallback"),
         ["locks"] = new JsonArray(WindowLocks.Snapshot().Select(l => (JsonNode)new JsonObject
         {
             ["window"] = l.Label, ["holder"] = l.Agent, ["handle"] = l.Handle,
