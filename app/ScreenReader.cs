@@ -77,6 +77,10 @@ public sealed class ScreenReader : IDisposable
             throw new CommandError("GUARD_BLOCKED",
                 $"suraksha rok: \"{title}\" ({process}) par haath band hai — banking/password-manager/Windows Security par control nahi chalta");
 
+        // v0.6.6: Chromium/Electron builds its UIA tree only after a client
+        // asks. Wake it once, then give the tree a moment to fill in.
+        var woke = ChromiumA11y.Wake(handle);
+
         AutomationElement root;
         try { root = _automation.FromHandle(handle); }
         catch (Exception e)
@@ -87,6 +91,13 @@ public sealed class ScreenReader : IDisposable
         var lines = new List<string>();
         var refs = new Dictionary<string, AutomationElement>();
         Walk(root, background, lines, refs);
+        for (var i = 0; woke && i < 5 && TreeHeuristics.IsTiny(lines, title); i++)
+        {
+            Thread.Sleep(300);
+            lines.Clear(); refs.Clear();
+            try { root = _automation.FromHandle(handle); } catch { break; }
+            Walk(root, background, lines, refs);
+        }
 
         // UWP (Calculator, Settings...): ApplicationFrameHost sirf frame deta
         // hai; asal app andar ki CoreWindow me hai — use alag se padho.

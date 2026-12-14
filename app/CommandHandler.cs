@@ -279,7 +279,8 @@ public sealed class CommandHandler : ICommandExecutor
             "window-lock", "virtual-input", "foreground-guard", "popup-alerts",
             "direct-route", "fast-screenshot", "hybrid-route", "notify",
             "dark-glass-panel", "agent-border", "stop-button", "task-list", "direct-tcp",
-            "glass-panel-v2", "panel-scroll", "direct-fallback"),
+            "glass-panel-v2", "panel-scroll", "direct-fallback",
+            "smooth-cursor", "verified-click", "chromium-a11y", "front-only-overlays", "direct-auto", "window-screenshot"),
         ["locks"] = new JsonArray(WindowLocks.Snapshot().Select(l => (JsonNode)new JsonObject
         {
             ["window"] = l.Label, ["holder"] = l.Agent, ["handle"] = l.Handle,
@@ -481,25 +482,8 @@ public sealed class CommandHandler : ICommandExecutor
             var cx = (int)(rect.Left + rect.Width / 2);
             var cy = (int)(rect.Top + rect.Height / 2);
             Glide(cx, cy, (int)Math.Max(8, Math.Min(rect.Width, rect.Height)));
-            // Pattern pehle: cursor/focus chhine bina kaam ho jata hai.
-            var fgBefore = Native.GetForegroundWindow();
-            if (!right && TryPattern(el))
-            {
-                _onMarker(cx, cy, false);
-                // Kuch app pattern par bhi saamne aa jate hain — background kaam me
-                // malik ki window wapas, aur jawab me saaf likha ho.
-                var restored = true;
-                if (background && Native.GetForegroundWindow() != fgBefore)
-                {
-                    Thread.Sleep(60);
-                    restored = FocusGuard.Restore(fgBefore);
-                    Log.Write($"pattern ne focus chheena, wapas: {restored}");
-                }
-                var res = AfterAction($"tap ho gaya: {name} (pattern, cursor nahi hila)", snap.Handle);
-                if (background) res["focus_kept"] = restored;
-                return res;
-            }
-            return PointerClick(snap, background, cx, cy, right, $"\"{name}\" par click", args);
+            var r0 = new Rectangle((int)rect.Left, (int)rect.Top, (int)rect.Width, (int)rect.Height);
+            return VerifiedClick(snap, background, cx, cy, right, $"\"{name}\" par click", args, el, r0);
         }
         if (args["x"] != null && args["y"] != null)
         {
@@ -514,54 +498,156 @@ public sealed class CommandHandler : ICommandExecutor
         throw new CommandError("bad_args", "tap ke liye ref, text ya x/y chahiye");
     }
 
-    // Pehle agent ka apna cursor (posted click, asli cursor nahi hilta);
-    // na chale to ijazat lekar asli click, aur cursor wapas wahin.
     private JsonObject PointerClick(ScreenReader.Snapshot snap, bool background,
-        int x, int y, bool right, string what, JsonObject args)
+        int x, int y, bool right, string what, JsonObject args) =>
+        VerifiedClick(snap, background, x, y, right, what, args, null, new Rectangle(x - 12, y - 12, 24, 24));
+
+    // v0.6.6 click engine (see ClickEngine.cs): UIA first (after waking
+    // Chromium accessibility), then a posted click, then -- only with the
+    // owner's permission -- a real foreground click that gives focus back.
+    // Each step is checked; the answer says which step worked and why, or
+    // verified=false with every attempt listed. Never a fake "done".
+    private JsonObject VerifiedClick(ScreenReader.Snapshot snap, bool background, int x, int y, bool right,
+        string what, JsonObject args, AutomationElement? el, Rectangle target)
     {
-        var (ok, why) = BackgroundInput.Click(snap.Handle, x, y, right);
-        if (ok)
-        {
-            _onMarker(x, y, false);
-            return AfterAction($"{what} ho gaya (agent cursor, aapka cursor nahi hila)", snap.Handle);
-        }
-        Log.Write($"posted click nahi chala: {why}");
-        if (background || !(args["allow_foreground"]?.GetValue<bool>() ?? false))
-            GainForeground(snap, what + $" ({why})", args);
-        else
-        {
-            GuardOwnerBusy(args, what);
-            if (!Permission.Request($"{what} — asli mouse chalega ({why}).", Agents.Current))
-                throw new CommandError("PERMISSION_DENIED", "malik ne mana kiya — kuch nahi chhua");
-            _fgGranted = true;
-        }
-        // Asli mouse: ek samay ek agent (InputGate), aur theek click se pehle jaanch.
-        lock (InputGate.Lock)
+        var h = snap.Handle;
+        var chromium = ChromiumA11y.IsChromiumTree(h);
+        if (chromium) ChromiumA11y.Wake(h);
+        var fgBefore = Native.GetForegroundWindow();
+        var before = ClickEngine.Capture(h, target);
+        var winsBefore = ClickEngine.AppWindows(snap.Pid);
+        var treeUseful = !TreeHeuristics.IsTiny(snap.Lines, snap.Title);
+        var linesBefore = snap.Lines.Select(StripRef).ToHashSet();
+        var attempts = new JsonArray();
+        string? winner = null, evidence = null;
+
+        bool Step(string method, bool hoverPossible, Func<bool> run)
         {
             CheckPaused(Agents.Current);
-            if (Native.GetForegroundWindow() != snap.Handle)
-                throw new CommandError("WRONG_WINDOW", "click se pehle window badal gayi — click nahi kiya");
+            var ran = false;
+            try { ran = run(); } catch (Exception e) { Log.Write($"click step {method}: {e.Message}"); }
+            if (!ran) { attempts.Add(new JsonObject { ["method"] = method, ["ran"] = false }); return false; }
             _onMarker(x, y, false);
-            Input.Click(x, y, right);
+            var (ok, ev) = Observe(h, snap, before, winsBefore, linesBefore, treeUseful, hoverPossible);
+            attempts.Add(new JsonObject { ["method"] = method, ["ran"] = true, ["verified"] = ok, ["evidence"] = ev });
+            if (ok) { winner = method; evidence = ev; }
+            else evidence ??= ev;
+            return ok;
         }
-        return AfterAction($"{what} ho gaya (asli mouse, ijazat se; cursor wapas rakha)", snap.Handle);
+
+        // 1. UIA (no cursor, no focus). For OCR/x,y clicks find the element under the point.
+        if (!right)
+        {
+            el ??= ClickEngine.ElementAt(h, x, y);
+            if (el != null)
+            {
+                var act = ClickEngine.Actionable(el);
+                if (Step("uia-invoke", false, () => ClickEngine.Invoke(act))
+                    || Step("uia-default-action", false, () => ClickEngine.DefaultAction(act))
+                    || Step("uia-pattern", false, () => ClickEngine.OtherPattern(act)))
+                    return ClickResult(snap, background, fgBefore, what, winner!, evidence!, attempts);
+            }
+        }
+        // 2. Posted click to the deepest child, own client coords.
+        string postWhy = "";
+        if (Step(chromium ? "posted-chromium" : "posted", true, () =>
+            {
+                var (ok, why, _) = BackgroundInput.ClickEx(h, x, y, right, allowChromium: true);
+                postWhy = why;
+                return ok;
+            }))
+            return ClickResult(snap, background, fgBefore, what, winner!, evidence!, attempts);
+        // A plain Win32 window takes posted clicks; if it ran there, a second
+        // (real) click could do the action twice -- stop and report honestly.
+        var postedRan = attempts.Any(a => a!["method"]!.GetValue<string>() == "posted" && a["ran"]!.GetValue<bool>());
+        // 3. Controlled foreground click: owner permission, lease/lock already
+        //    claimed by CaptureTarget, owner-busy guard, focus given back.
+        if (!postedRan && (args["allow_foreground"]?.GetValue<bool>() ?? false))
+        {
+            GainForeground(snap, what + (postWhy.Length > 0 ? $" ({postWhy})" : ""), args);
+            Step("foreground-mouse", true, () =>
+            {
+                lock (InputGate.Lock)
+                {
+                    CheckPaused(Agents.Current);
+                    if (Native.GetForegroundWindow() != h)
+                        throw new CommandError("WRONG_WINDOW", "click se pehle window badal gayi — click nahi kiya");
+                    Input.Click(x, y, right);
+                }
+                return true;
+            });
+            if (background && fgBefore != IntPtr.Zero && fgBefore != h)
+            {
+                var back = FocusGuard.Restore(fgBefore);
+                attempts.Add(new JsonObject { ["method"] = "focus-restored", ["ran"] = true, ["verified"] = back });
+            }
+            if (winner != null) return ClickResult(snap, background, fgBefore, what, winner, evidence!, attempts);
+        }
+        var res = AfterAction($"{what}: click bheja par asar pakka nahi hua", h);
+        res["verified"] = false;
+        res["code"] = "CLICK_NOT_VERIFIED";
+        res["evidence"] = evidence ?? "no step could run";
+        res["attempts"] = attempts;
+        res["note"] = postedRan
+            ? "posted click sent, but no change was seen. It may have had no visible effect -- read the screen before trying again; do not blindly repeat."
+            : (args["allow_foreground"]?.GetValue<bool>() ?? false)
+                ? "every method was tried and no change was seen -- read the screen before trying again."
+                : "background methods showed no change. The next step is a real (foreground) click: resend with allow_foreground=true (asks the owner).";
+        return res;
     }
 
-    private static bool TryPattern(AutomationElement el)
+    private (bool Ok, string Evidence) Observe(IntPtr h, ScreenReader.Snapshot snap, ClickEngine.Sig? before,
+        HashSet<IntPtr> winsBefore, HashSet<string> linesBefore, bool treeUseful, bool hoverPossible)
     {
-        try
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var last = "no-change-seen";
+        while (true)
         {
-            var invoke = el.Patterns.Invoke.PatternOrDefault;
-            if (invoke != null) { invoke.Invoke(); return true; }
-            var toggle = el.Patterns.Toggle.PatternOrDefault;
-            if (toggle != null) { toggle.Toggle(); return true; }
-            var select = el.Patterns.SelectionItem.PatternOrDefault;
-            if (select != null) { select.Select(); return true; }
-            var expand = el.Patterns.ExpandCollapse.PatternOrDefault;
-            if (expand != null) { expand.Expand(); return true; }
+            Thread.Sleep(sw.ElapsedMilliseconds < 300 ? 150 : 250);
+            var newWin = ClickEngine.AppWindows(snap.Pid).Except(winsBefore).Any();
+            var (outside, inside) = before != null ? ClickEngine.Changed(before, h) : (0, 0);
+            var tree = false;
+            if (treeUseful && (outside > 0 || inside > 0 || before == null || sw.ElapsedMilliseconds > 600))
+            {
+                try
+                {
+                    var now = _screen.CaptureWindow(h).Lines.Select(StripRef).ToHashSet();
+                    tree = !now.SetEquals(linesBefore);
+                }
+                catch { }
+            }
+            var (ok, ev) = ClickEvidence.Judge(new ClickEvidence.Signal(tree, newWin, outside, inside, false));
+            if (!ok && !hoverPossible && inside >= 2) (ok, ev) = (true, $"control-changed {inside:0.0}%");
+            if (ok) return (true, ev);
+            last = ev;
+            if (sw.ElapsedMilliseconds > 1100) return (false, last);
         }
-        catch { /* pattern fail: mouse fallback */ }
-        return false;
+    }
+
+    private JsonObject ClickResult(ScreenReader.Snapshot snap, bool background, IntPtr fgBefore, string what,
+        string method, string evidence, JsonArray attempts)
+    {
+        // Background work: some apps pull themselves to the front on Invoke.
+        // Give the owner's window back (a new window of the app still counts
+        // as evidence above, it was seen before this).
+        if (background && fgBefore != IntPtr.Zero && Native.GetForegroundWindow() != fgBefore)
+        {
+            Thread.Sleep(60);
+            attempts.Add(new JsonObject { ["method"] = "focus-restored", ["ran"] = true, ["verified"] = FocusGuard.Restore(fgBefore) });
+        }
+        var res = AfterAction($"{what} ho gaya ({method}, verified: {evidence})", snap.Handle);
+        res["verified"] = true;
+        res["method"] = method;
+        res["evidence"] = evidence;
+        res["attempts"] = attempts;
+        if (background) res["focus_kept"] = Native.GetForegroundWindow() == fgBefore;
+        return res;
+    }
+
+    private static string StripRef(string line)
+    {
+        var i = line.IndexOf(' ');
+        return i > 0 && line.StartsWith('@') ? line[(i + 1)..] : line;
     }
 
     // Type: sabse surakshit raasta value-set (pattern) hai — focus nahi chahiye,
@@ -816,10 +902,19 @@ public sealed class CommandHandler : ICommandExecutor
             }
             else
             {
-                bounds = System.Windows.Forms.Screen.PrimaryScreen!.Bounds;
+                // v0.6.6: --window / --process = only that window, never the
+                // whole screen. No target = the primary screen, as before.
+                var named = args["window"] != null || args["process"] != null;
+                if (named && Native.GetWindowRectPublic(snap.Handle, out var wr0))
+                    bounds = Rectangle.Intersect(wr0, SystemInformation.VirtualScreen);
+                else
+                    bounds = System.Windows.Forms.Screen.PrimaryScreen!.Bounds;
+                if (bounds.Width <= 0 || bounds.Height <= 0)
+                    throw new CommandError("screenshot_failed", "window is off-screen -- nothing to capture");
                 bitmap = new Bitmap(bounds.Width, bounds.Height);
                 using var g = Graphics.FromImage(bitmap);
                 g.CopyFromScreen(bounds.Location, Point.Empty, bounds.Size);
+                if (named) bounds = new Rectangle(0, 0, bounds.Width, bounds.Height);
             }
         }
         using var owned = bitmap;
@@ -1257,6 +1352,14 @@ public sealed class CommandHandler : ICommandExecutor
 
         Glide(x, y);
         var right = args["right"]?.GetValue<bool>() ?? false;
+        // v0.6.6: Chromium/Electron -> background-only click engine (UIA,
+        // then posted to the Chromium child), checked, never foreground.
+        if (ChromiumA11y.IsChromiumTree(snap.Handle))
+        {
+            var bgOnly = (JsonObject)args.DeepClone();
+            bgOnly["allow_foreground"] = false;
+            return VerifiedClick(snap, background, x, y, right, what, bgOnly, null, new Rectangle(x - 12, y - 12, 24, 24));
+        }
         var fgBefore = Native.GetForegroundWindow();
         var (ok, why, childClass) = BackgroundInput.ClickEx(snap.Handle, x, y, right);
         if (!ok)

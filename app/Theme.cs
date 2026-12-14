@@ -25,19 +25,18 @@ public static class Theme
     public static readonly Color Ink = Color.FromArgb(0x31, 0x2C, 0x2C);       // halke rang par text
 
     // Har agent ka apna rang (naam se pakka): glow, cursor, panel bindu.
+    // v0.6.6: bright, clearly different colours (no red: red means Stop).
+    // Slots go in order of first appearance, so agents never share a colour
+    // until there are more than 8 of them.
     private static readonly Color[] AgentPalette =
     {
-        Color.FromArgb(0xF5, 0xD8, 0x67), Color.FromArgb(0x9A, 0xAB, 0x63),
-        Color.FromArgb(0xE4, 0x9B, 0x56), Color.FromArgb(0xE4, 0x80, 0x9A),
-        Color.FromArgb(0x7F, 0xB8, 0xD6), Color.FromArgb(0xB3, 0x9D, 0xDB),
+        Color.FromArgb(0x0A, 0x84, 0xFF), Color.FromArgb(0x30, 0xD1, 0x58),
+        Color.FromArgb(0xFF, 0x9F, 0x0A), Color.FromArgb(0xBF, 0x5A, 0xF2),
+        Color.FromArgb(0x40, 0xC8, 0xE0), Color.FromArgb(0xFF, 0xD6, 0x0A),
+        Color.FromArgb(0xFF, 0x6B, 0xC1), Color.FromArgb(0x8E, 0x8C, 0xFF),
     };
-    public static Color AgentColor(string? agent)
-    {
-        if (string.IsNullOrWhiteSpace(agent)) return Accent;
-        var h = 0;
-        foreach (var c in agent.ToLowerInvariant()) h = unchecked(h * 31 + c);
-        return AgentPalette[(int)((uint)h % AgentPalette.Length)];
-    }
+    public static Color AgentColor(string? agent) =>
+        string.IsNullOrWhiteSpace(agent) ? Accent : AgentPalette[AgentColors.Slot(agent, AgentPalette.Length)];
     // Abhi chal rahe agent ka rang — glow isi se rangta hai.
     public static Color GlowColor => AgentColor(Activity.Agent);
 

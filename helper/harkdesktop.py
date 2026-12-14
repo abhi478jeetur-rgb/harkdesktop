@@ -222,7 +222,7 @@ class TransportError(Exception):
     """Relay se judav beech me toota — jawab aaya hi nahi (ya adhoora aaya)."""
 
 
-VERSION = "0.6.4"
+VERSION = "0.6.6"
 STATS = {"requests": 0, "transport_errors": 0, "pieces": 0, "piece_retries": 0,
          "piece_splits": 0, "read_retries": 0, "outcome_checks": 0, "resent_same_rid": 0,
          "route_direct": 0, "route_relay": 0, "route_switches": 0}

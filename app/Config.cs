@@ -23,6 +23,7 @@ public sealed class Config : IRelayIdentity
     public bool ReadOnly { get; set; }             // sirf-dekhna: control band
     public List<string> BlockedAgents { get; set; } = new();
     public bool PanelAuto { get; set; } = true;    // kaam shuru hote hi Live panel khud khule
+    public bool PanelUserClosed { get; set; }    // v0.6.6: owner closed the panel with H; survives restart
     public int PanelX { get; set; } = -1;
     public int PanelY { get; set; } = -1;
     public List<string> AllowedFolders { get; set; } = new();

@@ -28,6 +28,21 @@ public static class SelfTest
         }
     }
 
+    private const string ChromeTestPage = """
+<!doctype html><html><head><title>HarkChromeTest</title><meta charset="utf-8">
+<style>body{font:16px Segoe UI;margin:16px;background:#fff}
+.nav{display:inline-block;padding:8px 14px;background:#334;color:#fff;border-radius:6px;cursor:pointer}
+#panel{display:none;margin-top:12px;padding:30px;background:#2b6;color:#fff;font-size:22px}
+button{margin-left:12px;padding:8px 14px}</style></head><body>
+<div class="nav" id="settings">Settings</div><button id="count">Count 0</button>
+<div id="panel">Settings opened</div>
+<script>
+let n=0;
+document.getElementById('settings').addEventListener('click',()=>{document.getElementById('panel').style.display='block';document.title='HarkChromeTest settings-open count-'+n;});
+document.getElementById('count').addEventListener('click',e=>{n++;e.target.textContent='Count '+n;document.title=document.title.replace(/ count-\d+/,'')+' count-'+n;});
+</script></body></html>
+""";
+
     private static readonly JsonArray Results = new();
     private static int _fail;
 
@@ -213,21 +228,47 @@ public static class SelfTest
             return (blocked == bad.Length && PathGuard.IsUnder(good, PathGuard.DefaultInbox), $"band={blocked}/{bad.Length}, theek={good}");
         });
 
-        Check("insaan jaisa cursor raasta", () =>
+        Check("v0.6.6 cursor glides smoothly (eased, no teleport) and pauses before the click", () =>
         {
-            var path = HumanPath.Build(new Point(100, 100), new Point(900, 500), 24, new Random(7));
-            var ms = path.Sum(p => p.DelayMs);
-            var end = path[^1].P;
-            var straight = path.All(p => Math.Abs((p.P.Y - 100) * 800 - (p.P.X - 100) * 400) < 2000);
-            return (end == new Point(900, 500) && ms is > 150 and < 1300 && !straight && path.Count > 10,
-                $"{path.Count} kadam, {ms}ms, seedhi rekha nahi={!straight}");
+            using var ghost = new GhostCursor("Agent1");
+            ghost.GlideTo(new Point(200, 200)); // first appearance
+            var sw = Stopwatch.StartNew();
+            ghost.GlideTo(new Point(900, 520));
+            var wall = sw.ElapsedMilliseconds;
+            Native.GetWindowRectPublic(ghost.Handle, out var wr);
+            var dist = GlidePlan.Distance(new Point(200, 200), new Point(900, 520));
+            var fps = ghost.LastFrames * 1000.0 / Math.Max(1, ghost.LastDurationMs);
+            var ok = ghost.Visible && ghost.Position == new Point(900, 520) && wr.Left == 896 && wr.Top == 517
+                     && ghost.LastFrames >= 30 && ghost.LastMaxStepPx <= 45
+                     && wall >= ghost.LastDurationMs + GlidePlan.DwellBeforeClickMs - 20;
+            return (ok, $"{dist:0}px in {ghost.LastDurationMs}ms (+{GlidePlan.DwellBeforeClickMs}ms dwell, wall {wall}ms), " +
+                        $"{ghost.LastFrames} frames (~{fps:0} fps), biggest frame step {ghost.LastMaxStepPx}px, window at {wr.Location}");
         });
 
-        Check("agent cursor dikhta aur pahunchta hai", () =>
+        Check("v0.6.6 cursor clearly visible on screen, distinct colour per agent", () =>
         {
-            using var ghost = new GhostCursor();
-            ghost.GlideTo(new Point(400, 300));
-            return (ghost.Visible && Math.Abs(ghost.Position.X - 400) <= 1, $"pos={ghost.Position}, visible={ghost.Visible}");
+            AgentColors.Reset();
+            var c1 = Theme.AgentColor("Agent1"); var c2 = Theme.AgentColor("Agent2");
+            using var g1 = new GhostCursor("Agent1");
+            using var g2 = new GhostCursor("Agent2");
+            g1.GlideTo(new Point(300, 420)); g2.GlideTo(new Point(520, 420));
+            for (var i = 0; i < 5; i++) { Application.DoEvents(); Thread.Sleep(30); }
+            int Count(Point at, Color c)
+            {
+                using var b = new Bitmap(60, 40);
+                using (var g = Graphics.FromImage(b)) g.CopyFromScreen(at.X - 4, at.Y - 3, 0, 0, b.Size, CopyPixelOperation.SourceCopy | CopyPixelOperation.CaptureBlt);
+                var n = 0;
+                for (var y = 0; y < b.Height; y++)
+                    for (var x = 0; x < b.Width; x++)
+                    {
+                        var p = b.GetPixel(x, y);
+                        if (Math.Abs(p.R - c.R) + Math.Abs(p.G - c.G) + Math.Abs(p.B - c.B) < 40) n++;
+                    }
+                return n;
+            }
+            var n1 = Count(new Point(300, 420), c1); var n2 = Count(new Point(520, 420), c2);
+            return (c1 != c2 && n1 > 40 && n2 > 40,
+                $"Agent1 {ColorTranslator.ToHtml(c1)} {n1} px on screen, Agent2 {ColorTranslator.ToHtml(c2)} {n2} px on screen");
         });
 
         Check("window ke kinare agent ke rang ki line, bahar roshni nahi", () =>
@@ -374,6 +415,111 @@ public static class SelfTest
             Agents.SetTarget("GuardAgent", 0, "");
             return (blocked == "GuardAgent" && afterStop == null,
                 $"kaam par roka={blocked}, Stop ke baad khula={afterStop == null}");
+        });
+
+        Check("v0.6.6 border + red Stop + name badge only on the front window (real windows)", () =>
+        {
+            using var badge = new AgentBadge("FrontAgent");
+            using var glow = new WindowGlow();
+            using var stop = new StopButton("FrontAgent");
+            Rectangle fr = Rectangle.Empty; form.Invoke(() => fr = form.Bounds);
+            (bool B, bool G, bool S) Shown() => (badge.Visible, glow.Visible, stop.Visible);
+            void Apply() { AgentOverlaySet.Apply("FrontAgent", formHandle, fr, false, "front test", AgentOverlaySet.IsFront(formHandle), badge, glow, stop); for (var i = 0; i < 4; i++) { Application.DoEvents(); Thread.Sleep(40); } }
+            FocusGuard.Bring(front.Handle); Apply(); var back1 = Shown();
+            FocusGuard.Bring(formHandle); Apply(); var fronted = Shown();
+            FocusGuard.Bring(front.Handle); Apply(); var back2 = Shown();
+            AgentOverlaySet.Apply("FrontAgent", formHandle, fr, true, "", true, badge, glow, stop); Application.DoEvents();
+            var pausedFront = Shown();
+            stop.HideButton(); glow.Stop(); badge.Hide();
+            var ok = back1 == (false, false, false) && fronted == (true, true, true) && back2 == (false, false, false)
+                     && pausedFront == (true, false, true);
+            return (ok, $"background={back1}, front={fronted}, background again={back2}, paused+front={pausedFront} (badge, border, stop)");
+        });
+
+        Check("v0.6.6 owner cannot click/type in the agent's window until red Stop (real hook live)", () =>
+        {
+            using var hook = new TakeoverHook(_ => { });
+            using var stop = new StopButton("HookAgent");
+            stop.Place(new Rectangle(0, 0, 200, 200), false);
+            lock (CommandHandler.OwnWindows) CommandHandler.OwnWindows.Add(stop.Handle);
+            Cmd("plan", new JsonObject { ["_agent"] = "HookAgent", ["doing"] = "hook test" });
+            Agents.SetTarget("HookAgent", (long)formHandle, "HarkSelfTest");
+            var ownerBlocked = TakeoverHook.ShouldBlockOwnerInput(formHandle, injected: false);
+            var agentPasses = !TakeoverHook.ShouldBlockOwnerInput(formHandle, injected: true);
+            var stopPasses = !TakeoverHook.ShouldBlockOwnerInput(stop.Handle, injected: false);
+            var otherPasses = !TakeoverHook.ShouldBlockOwnerInput(front.Handle, injected: false);
+            // The agent's own (injected) real click must still reach the window with the hook live.
+            var before = 0; form.Invoke(() => before = form.Clicks);
+            Rectangle br = Rectangle.Empty; form.Invoke(() => br = form.Btn.RectangleToScreen(form.Btn.ClientRectangle));
+            Input.Click(br.Left + br.Width / 2, br.Top + br.Height / 2);
+            for (var i = 0; i < 6; i++) { Application.DoEvents(); Thread.Sleep(50); }
+            var after = 0; form.Invoke(() => after = form.Clicks);
+            Agents.SetPaused("HookAgent", true);
+            var freeAfterStop = !TakeoverHook.ShouldBlockOwnerInput(formHandle, injected: false);
+            Agents.SetPaused("HookAgent", false);
+            Agents.SetTarget("HookAgent", 0, "");
+            lock (CommandHandler.OwnWindows) CommandHandler.OwnWindows.Remove(stop.Handle);
+            stop.HideButton();
+            FocusGuard.Bring(front.Handle);
+            var ok = hook.Active && ownerBlocked && agentPasses && stopPasses && otherPasses && after == before + 1 && freeAfterStop;
+            return (ok, $"hook live={hook.Active}, owner blocked={ownerBlocked}, agent injected passes={agentPasses} (clicks {before}->{after}), " +
+                        $"Stop passes={stopPasses}, other window free={otherPasses}, free after Stop={freeAfterStop}. " +
+                        "Note: a real non-injected owner click cannot be generated on CI.");
+        });
+
+        Check("v0.6.6 panel closed with H stays closed (agent work/permission/restart do not reopen it)", () =>
+        {
+            using var panel = new ActivityPanel(() => true, () => false, () => { });
+            var gate = new PanelGate();
+            void Auto() { if (gate.ShouldShow(auto: true)) panel.ShowAt(null); Application.DoEvents(); }
+            Auto(); var openedAuto = panel.Visible;
+            gate.ClosedByOwner(); panel.Hide();
+            var reopened = 0;
+            for (var i = 0; i < 30; i++) { Auto(); if (panel.Visible) reopened++; }
+            var restarted = new PanelGate(gate.UserClosed); // value saved in config
+            if (restarted.ShouldShow(auto: true)) panel.ShowAt(null);
+            var afterRestart = panel.Visible;
+            if (restarted.ShouldShow(auto: false)) panel.ShowAt(null); // owner presses H
+            Application.DoEvents();
+            var ownerOpen = panel.Visible;
+            panel.Hide();
+            return (openedAuto && reopened == 0 && !afterRestart && ownerOpen,
+                $"auto-open before close={openedAuto}, reopened by 30 agent events={reopened}, after restart={afterRestart}, owner H opens={ownerOpen}");
+        });
+
+        Check("v0.6.6 panel scroll leaves no ghost (scroll down and back = same pixels, header fixed)", () =>
+        {
+            for (var i = 0; i < 6; i++)
+            {
+                Activity.SetAgent($"GhostAgent{i}");
+                Activity.SetPlan($"goal {i}", $"task {i} running with a longer description so the card grows", null, "next step", null);
+            }
+            using var panel = new ActivityPanel(() => true, () => false, () => { });
+            panel.ShowAt(null);
+            for (var i = 0; i < 8; i++) { Application.DoEvents(); Thread.Sleep(50); }
+            Bitmap Grab() { for (var i = 0; i < 6; i++) { Application.DoEvents(); Thread.Sleep(40); } return Native.PrintWindowBitmap(panel.Handle) ?? throw new Exception("PrintWindow failed"); }
+            using var a = Grab();
+            panel.ScrollY = 160; using var b = Grab();
+            panel.ScrollY = 40; using var c0 = Grab();
+            panel.ScrollY = 0; using var c = Grab();
+            double Diff(Bitmap x, Bitmap y, int top, int bottom)
+            {
+                if (x.Size != y.Size) return 100;
+                int n = 0, d = 0;
+                for (var yy = top; yy < Math.Min(bottom, x.Height); yy += 2)
+                    for (var xx = 0; xx < x.Width; xx += 2)
+                    {
+                        n++;
+                        var p = x.GetPixel(xx, yy); var q = y.GetPixel(xx, yy);
+                        if (Math.Abs(p.R - q.R) + Math.Abs(p.G - q.G) + Math.Abs(p.B - q.B) > 30) d++;
+                    }
+                return 100.0 * d / Math.Max(1, n);
+            }
+            var backSame = Diff(a, c, 0, a.Height);
+            var moved = Diff(a, b, 60, a.Height);
+            var header = Diff(a, b, 0, 48);
+            var ok = panel.ScrollY == 0 && backSame < 0.5 && moved > 2 && header < 3 && panel.Height <= ActivityPanel.DefaultH;
+            return (ok, $"scroll 0->160->40->0: back-to-start diff {backSame:0.00}% (ghost if >0.5), body moved {moved:0.0}%, header changed {header:0.0}%, h={panel.Height}");
         });
 
         Check("floating Pause button dikhta hai", () =>
@@ -573,6 +719,125 @@ public static class SelfTest
             var lr = QuietLaunch.Launch(f);
             foreach (var p in Process.GetProcessesByName("notepad")) { try { p.Kill(); } catch { } }
             return (lr.StayedBack, $"method={lr.Method}, chheena={lr.Stolen} ({lr.StolenMs} ms), wapas={lr.Restored}, focus bacha={lr.StayedBack}");
+        });
+
+        // ---- v0.6.6: real Chromium window (Edge/Chrome in --app mode, the
+        // same engine and window classes as an Electron app like TalonClip).
+        IntPtr chromeWin = IntPtr.Zero; uint chromePid = 0;
+        Check("v0.6.6 Chromium app window opens (Electron-like test target)", () =>
+        {
+            var exe = new[]
+            {
+                @"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+                @"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+                @"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            }.FirstOrDefault(File.Exists) ?? throw new SkipException("no Edge/Chrome on this machine");
+            var html = Path.Combine(Path.GetTempPath(), "hark-chrome-test.html");
+            File.WriteAllText(html, ChromeTestPage);
+            var profile = Path.Combine(Path.GetTempPath(), "hark-chrome-profile");
+            Process.Start(new ProcessStartInfo(exe,
+                $"--app=\"file:///{html.Replace('\\', '/')}\" --user-data-dir=\"{profile}\" --no-first-run " +
+                "--no-default-browser-check --disable-sync --window-position=560,330 --window-size=440,320")
+                { UseShellExecute = false });
+            var sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < 20000 && chromeWin == IntPtr.Zero)
+            {
+                chromeWin = Native.VisibleWindows().FirstOrDefault(w => w.Title.StartsWith("HarkChromeTest"))?.Handle ?? IntPtr.Zero;
+                Application.DoEvents(); Thread.Sleep(250);
+            }
+            if (chromeWin == IntPtr.Zero) return (false, $"{Path.GetFileName(exe)} window did not appear in 20 s");
+            chromePid = Native.WindowProcess(chromeWin).Pid;
+            Thread.Sleep(1500); // page load
+            FocusGuard.Bring(front.Handle);
+            return (BackgroundInput.IsChromium(chromeWin),
+                $"{Path.GetFileName(exe)} class={BackgroundInput.ClassName(chromeWin)}, renderer children={Native.ChildWindows(chromeWin, "Chrome_RenderWidgetHostHWND").Count}, {sw.ElapsedMilliseconds} ms");
+        });
+
+        Check("v0.6.6 Chromium screen: accessibility woken, page text readable", () =>
+        {
+            if (chromeWin == IntPtr.Zero) throw new SkipException("no Chromium window");
+            var r = Cmd("screen", new JsonObject { ["window"] = "HarkChromeTest", ["no_map"] = true });
+            var lines = (r["lines"] as JsonArray)!.Select(n => n!.GetValue<string>()).ToList();
+            return (lines.Any(l => l.Contains("Settings")) && lines.Any(l => l.Contains("Count 0")),
+                $"{lines.Count} lines; Settings={lines.Any(l => l.Contains("Settings"))}, Count={lines.Any(l => l.Contains("Count 0"))}");
+        });
+
+        Check("v0.6.6 Chromium tap by text (div with onclick, like Electron Settings) lands, verified, focus kept", () =>
+        {
+            if (chromeWin == IntPtr.Zero) throw new SkipException("no Chromium window");
+            FocusGuard.Bring(front.Handle);
+            var fgBefore = Native.GetForegroundWindow();
+            var r = Cmd("tap", new JsonObject { ["window"] = "HarkChromeTest", ["text"] = "Settings", ["_agent"] = "ChromeAgent" });
+            WindowLeases.Reset();
+            Thread.Sleep(300);
+            var title = Native.WindowTitle(chromeWin);
+            var focusKept = Native.GetForegroundWindow() == fgBefore;
+            return (r["verified"]?.GetValue<bool>() == true && title.Contains("settings-open") && focusKept,
+                $"verified={r["verified"]}, method={r["method"]}, evidence={r["evidence"]}, title=\"{title}\", focus kept={focusKept}, attempts={r["attempts"]?.ToJsonString()}");
+        });
+
+        Check("v0.6.6 Chromium tap by x,y (OCR-style point) lands via UIA-from-point, verified", () =>
+        {
+            if (chromeWin == IntPtr.Zero) throw new SkipException("no Chromium window");
+            using var uia = new FlaUI.UIA3.UIA3Automation();
+            var btn = uia.FromHandle(chromeWin).FindFirstDescendant(cf => cf.ByName("Count 0"))
+                ?? throw new Exception("Count button not in UIA tree");
+            var b = btn.BoundingRectangle;
+            var x = (int)(b.Left + b.Width / 2); var y = (int)(b.Top + b.Height / 2);
+            FocusGuard.Bring(front.Handle);
+            var r = Cmd("tap", new JsonObject { ["window"] = "HarkChromeTest", ["x"] = x, ["y"] = y, ["_agent"] = "ChromeAgent" });
+            WindowLeases.Reset();
+            Thread.Sleep(300);
+            var title = Native.WindowTitle(chromeWin);
+            return (r["verified"]?.GetValue<bool>() == true && title.Contains("count-1"),
+                $"({x},{y}) verified={r["verified"]}, method={r["method"]}, evidence={r["evidence"]}, title=\"{title}\"");
+        });
+
+        Check("v0.6.6 Chromium tap on empty space: honest verified=false, no fake success", () =>
+        {
+            if (chromeWin == IntPtr.Zero) throw new SkipException("no Chromium window");
+            Native.GetWindowRectPublic(chromeWin, out var wr);
+            FocusGuard.Bring(front.Handle);
+            var titleBefore = Native.WindowTitle(chromeWin);
+            var r = Cmd("tap", new JsonObject { ["window"] = "HarkChromeTest", ["x"] = wr.Right - 30, ["y"] = wr.Bottom - 30, ["_agent"] = "ChromeAgent" });
+            WindowLeases.Reset();
+            var same = Native.WindowTitle(chromeWin) == titleBefore;
+            return (r["verified"]?.GetValue<bool>() == false && r["code"]?.GetValue<string>() == "CLICK_NOT_VERIFIED" && same,
+                $"verified={r["verified"]}, code={r["code"]}, evidence={r["evidence"]}, attempts={r["attempts"]?.ToJsonString()}");
+        });
+
+        Check("v0.6.6 vclick on Chromium: background engine, verified (old build refused it)", () =>
+        {
+            if (chromeWin == IntPtr.Zero) throw new SkipException("no Chromium window");
+            FocusGuard.Bring(front.Handle);
+            var fgBefore = Native.GetForegroundWindow();
+            var r = Cmd("vclick", new JsonObject { ["window"] = "HarkChromeTest", ["text"] = "Count 1", ["_agent"] = "ChromeAgent" });
+            WindowLeases.Reset();
+            Thread.Sleep(300);
+            var title = Native.WindowTitle(chromeWin);
+            var kept = Native.GetForegroundWindow() == fgBefore;
+            try { Process.Start(new ProcessStartInfo("taskkill", $"/PID {chromePid} /T /F") { CreateNoWindow = true, UseShellExecute = false })?.WaitForExit(5000); } catch { }
+            return (r["verified"]?.GetValue<bool>() == true && title.Contains("count-2") && kept,
+                $"verified={r["verified"]}, method={r["method"]}, title=\"{title}\", focus kept={kept}");
+        });
+
+        Check("v0.6.6 screenshot --window returns only that window (foreground and background)", () =>
+        {
+            Rectangle fr = Rectangle.Empty; form.Invoke(() => fr = form.Bounds);
+            FocusGuard.Bring(front.Handle);
+            var sw = Stopwatch.StartNew();
+            var bg = Cmd("screenshot", new JsonObject { ["window"] = "HarkSelfTest", ["max_width"] = 3840, ["_big_ok"] = true });
+            var bgMs = sw.ElapsedMilliseconds;
+            FocusGuard.Bring(formHandle);
+            var fg = Cmd("screenshot", new JsonObject { ["window"] = "HarkSelfTest", ["max_width"] = 3840, ["_big_ok"] = true });
+            FocusGuard.Bring(front.Handle);
+            WindowLeases.Reset();
+            int W2(JsonObject r) => r["width"]!.GetValue<int>(); int H2(JsonObject r) => r["height"]!.GetValue<int>();
+            var scr = Screen.PrimaryScreen!.Bounds;
+            var ok = Math.Abs(W2(bg) - fr.Width) <= 2 && Math.Abs(H2(bg) - fr.Height) <= 2
+                     && Math.Abs(W2(fg) - fr.Width) <= 2 && Math.Abs(H2(fg) - fr.Height) <= 2
+                     && fg["background"]!.GetValue<bool>() == false;
+            return (ok, $"window {fr.Width}x{fr.Height}; background shot {W2(bg)}x{H2(bg)} in {bgMs} ms; foreground shot {W2(fg)}x{H2(fg)} (screen is {scr.Width}x{scr.Height})");
         });
 
         Check("update: version tulna", () =>

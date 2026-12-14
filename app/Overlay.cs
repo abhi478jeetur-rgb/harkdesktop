@@ -125,6 +125,13 @@ public abstract class LayeredForm : Form
         finally { bitmap.UnlockBits(data); }
     }
 
+    // v0.6.6: move without re-rendering (one cheap SetWindowPos per frame).
+    protected void MoveNoActivate(int x, int y)
+    {
+        if (!IsHandleCreated) return;
+        SetWindowPos(Handle, IntPtr.Zero, x, y, 0, 0, SwpNoSize | SwpNoActivate | 0x0004 /* NOZORDER */);
+    }
+
     public void ShowNoActivate()
     {
         if (!Visible) Show();
@@ -602,169 +609,146 @@ public sealed class WindowGlow : LayeredForm
     }
 }
 
-// Agent ka apna cursor: neela teer jo insaan ki tarah chalta hai —
-// halka mod (bezier), shuru dheere-beech tez-ant dheere (minimum-jerk),
-// doori ke hisaab se samay (Fitts), kabhi-kabhi zara aage nikal kar
-// waapas, aur halki kampan. Malik ka asli cursor kabhi nahi hilta.
-// Click-through layered window; sirf chalte waqt dikhta hai.
+// v0.6.6 agent cursor: glides like a real mouse. The arrow is drawn once
+// per state (not per frame); each frame only moves the window. Position is
+// sampled from GlidePlan by real elapsed time, so a late frame lands further
+// along the same eased arc instead of jumping. Bigger arrow with a white
+// outline and dark halo, in the agent's own colour, plus a name pill.
+// Click-through, never takes focus; the owner's real cursor never moves.
 public sealed class GhostCursor : LayeredForm
 {
-    private const int Box = 34;
-    // Har agent ka apna cursor: apne rang ka teer + naam ki chhoti goli,
-    // malik ke cursor se alag pehchaan.
+    private const int Box = 40;
     private readonly string _agent;
-    private int _labelW;
+    private readonly int _labelW;
     private Point _pos = new(-1, -1);
-    private readonly System.Windows.Forms.Timer _hide = new() { Interval = 2500 };
-    private readonly Random _rng = new();
-    private Bitmap? _arrow;
+    private readonly System.Windows.Forms.Timer _hide = new() { Interval = 6000 };
+    private readonly System.Windows.Forms.Timer _release = new() { Interval = 130 };
+    private Bitmap? _normal, _pressed;
+    private bool _isPressed;
+    public int LastFrames { get; private set; }
+    public int LastMaxStepPx { get; private set; }
+    public int LastDurationMs { get; private set; }
+
+    [DllImport("winmm.dll")] private static extern uint timeBeginPeriod(uint ms);
+    [DllImport("winmm.dll")] private static extern uint timeEndPeriod(uint ms);
 
     public GhostCursor(string agent = "") : base(clickThrough: true)
     {
         _agent = agent;
         if (agent.Length > 0)
         {
-            using var f = new Font("Segoe UI Semibold", 8f);
-            _labelW = TextRenderer.MeasureText(agent, f).Width + 14;
+            using var f = new Font("Segoe UI Semibold", 8.5f);
+            _labelW = TextRenderer.MeasureText(agent, f).Width + 16;
         }
         Size = new Size(Box + _labelW, Box);
         _hide.Tick += (_, _) => { _hide.Stop(); Hide(); };
+        _release.Tick += (_, _) => { _release.Stop(); SetPressed(false); };
     }
 
     public Point Position => _pos;
 
-    // UI thread par chalao. Rukta hai jab tak cursor pahunch na jaye.
+    // Run on the UI thread. Returns once the cursor has arrived and dwelled.
     public void GlideTo(Point target, int targetWidth = 24)
     {
+        _ = targetWidth;
         _hide.Stop();
-        if (_pos.X < 0) _pos = new Point(target.X - 160, target.Y + 90);
-        var path = HumanPath.Build(_pos, target, targetWidth, _rng);
-        foreach (var (p, delayMs) in path)
+        if (_pos.X < 0) _pos = Cursor.Position; // first appearance: from the real mouse, not out of nowhere
+        var from = _pos;
+        var dur = GlidePlan.DurationMs(GlidePlan.Distance(from, target));
+        LastDurationMs = dur; LastFrames = 0; LastMaxStepPx = 0;
+        SetPressed(false);
+        Place(from);
+        timeBeginPeriod(1);
+        try
         {
-            Place(p);
-            Application.DoEvents();
-            if (delayMs > 0) Thread.Sleep(delayMs);
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var prev = from;
+            while (sw.ElapsedMilliseconds < dur)
+            {
+                var p = GlidePlan.At(from, target, sw.Elapsed.TotalMilliseconds / dur);
+                var pt = new Point((int)Math.Round(p.X), (int)Math.Round(p.Y));
+                if (pt != prev)
+                {
+                    LastMaxStepPx = Math.Max(LastMaxStepPx, (int)Math.Ceiling(GlidePlan.Distance(prev, pt)));
+                    Place(pt);
+                    prev = pt;
+                    LastFrames++;
+                }
+                Application.DoEvents();
+                Thread.Sleep(4); // ~120-200 fps; the curve, not the sleep, sets the position
+            }
+            LastMaxStepPx = Math.Max(LastMaxStepPx, (int)Math.Ceiling(GlidePlan.Distance(prev, target)));
+            Place(target);
+            // Arrive, pause a moment, then the click (like a person).
+            var dwell = System.Diagnostics.Stopwatch.StartNew();
+            while (dwell.ElapsedMilliseconds < GlidePlan.DwellBeforeClickMs) { Application.DoEvents(); Thread.Sleep(5); }
         }
-        Place(target);
+        finally { timeEndPeriod(1); }
     }
 
+    // Pressed look while the click lands; released by a timer (non-blocking).
     public void Press()
     {
-        // Dabane ka chhota sanket: teer zara chhota, phir wapas.
-        Draw(0.82f);
-        Application.DoEvents();
-        Thread.Sleep(_rng.Next(60, 120));
-        Draw(1f);
-        _hide.Start();
+        SetPressed(true);
+        _release.Stop(); _release.Start();
+        _hide.Stop(); _hide.Start();
     }
 
     private void Place(Point p)
     {
         _pos = p;
-        Location = new Point(p.X - 3, p.Y - 2);
-        if (!Visible) ShowNoActivate();
-        Draw(1f);
+        if (!Visible) { Location = new Point(p.X - 4, p.Y - 3); ShowNoActivate(); Redraw(); }
+        else MoveNoActivate(p.X - 4, p.Y - 3);
     }
 
-    private void Draw(float scale)
+    private void SetPressed(bool pressed)
     {
-        _arrow?.Dispose();
-        _arrow = new Bitmap(Box + _labelW, Box, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
-        using (var g = Graphics.FromImage(_arrow))
+        _isPressed = pressed;
+        if (Visible) Redraw();
+    }
+
+    private void Redraw()
+    {
+        var bmp = _isPressed ? (_pressed ??= DrawArrow(0.84f)) : (_normal ??= DrawArrow(1f));
+        Render(bmp, 255, premultiplied: true);
+    }
+
+    private Bitmap DrawArrow(float scale)
+    {
+        var bmp = new Bitmap(Box + _labelW, Box, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+        using var g = Graphics.FromImage(bmp);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.Clear(Color.Transparent);
+        g.TranslateTransform(4, 3);
+        g.ScaleTransform(scale * 1.2f, scale * 1.2f);
+        var pts = new PointF[]
         {
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.Clear(Color.Transparent);
-            g.TranslateTransform(3, 2);
-            g.ScaleTransform(scale, scale);
-            var pts = new PointF[]
-            {
-                new(0, 0), new(0, 21), new(5.5f, 16), new(9.5f, 24.5f),
-                new(13, 23), new(9, 14.5f), new(16, 14.5f),
-            };
-            using var shadow = new SolidBrush(Color.FromArgb(70, 0, 0, 0));
-            g.TranslateTransform(1.5f, 1.5f);
-            g.FillPolygon(shadow, pts);
-            g.TranslateTransform(-1.5f, -1.5f);
-            var col = _agent.Length > 0 ? Theme.AgentColor(_agent) : Theme.Accent;
-            using var fill = new SolidBrush(col);
-            g.FillPolygon(fill, pts);
-            using var pen = new Pen(Color.White, 1.6f) { LineJoin = LineJoin.Round };
-            g.DrawPolygon(pen, pts);
-            if (_labelW > 0)
-            {
-                g.ResetTransform();
-                var r = new Rectangle(Box - 6, 14, _labelW - 2, 16);
-                using var lp = Theme.Rounded(r, 8);
-                using var lb = new SolidBrush(col);
-                g.FillPath(lb, lp);
-                using var lf = new Font("Segoe UI Semibold", 8f);
-                using var tb = new SolidBrush(Theme.OnFill(col));
-                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
-                g.DrawString(_agent, lf, tb, r.Left + 6, r.Top + 1);
-            }
+            new(0, 0), new(0, 21), new(5.5f, 16), new(9.5f, 24.5f),
+            new(13, 23), new(9, 14.5f), new(16, 14.5f),
+        };
+        var col = Theme.AgentColor(_agent);
+        using (var halo = new Pen(Color.FromArgb(150, 0, 0, 0), 4.2f) { LineJoin = LineJoin.Round })
+            g.DrawPolygon(halo, pts); // dark halo: visible on white and on dark apps
+        using (var fill = new SolidBrush(col)) g.FillPolygon(fill, pts);
+        using (var pen = new Pen(Color.White, 1.8f) { LineJoin = LineJoin.Round }) g.DrawPolygon(pen, pts);
+        if (_labelW > 0)
+        {
+            g.ResetTransform();
+            var r = new Rectangle(Box - 8, 18, _labelW - 2, 18);
+            using var lp = Theme.Rounded(r, 9);
+            using (var lb = new SolidBrush(col)) g.FillPath(lb, lp);
+            using (var edge = new Pen(Color.FromArgb(200, 255, 255, 255), 1.2f)) g.DrawPath(edge, lp);
+            using var lf = new Font("Segoe UI Semibold", 8.5f);
+            using var tb = new SolidBrush(Theme.OnFill(col));
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+            g.DrawString(_agent, lf, tb, r.Left + 7, r.Top + 1);
         }
-        Render(_arrow, 255, premultiplied: true);
+        return bmp;
     }
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) { _hide.Dispose(); _arrow?.Dispose(); }
+        if (disposing) { _hide.Dispose(); _release.Dispose(); _normal?.Dispose(); _pressed?.Dispose(); }
         base.Dispose(disposing);
-    }
-}
-
-// Insaan jaisa raasta: alag class taaki selftest bina window ke parkh sake.
-public static class HumanPath
-{
-    public static List<(Point P, int DelayMs)> Build(Point from, Point to, int targetWidth, Random rng)
-    {
-        var list = new List<(Point, int)>();
-        double dx = to.X - from.X, dy = to.Y - from.Y;
-        var dist = Math.Sqrt(dx * dx + dy * dy);
-        if (dist < 2) { list.Add((to, 0)); return list; }
-        // Fitts: MT = a + b*log2(D/W + 1), halka lognormal pherbadal.
-        var w = Math.Max(8, targetWidth);
-        var mt = (90 + 130 * Math.Log2(dist / w + 1)) * Math.Exp(NextGaussian(rng) * 0.08);
-        mt = Math.Clamp(mt, 120, 900);
-        var steps = Math.Max(8, (int)(mt / 12));   // ~80 Hz
-        // Bezier ke do control point: rekha ke lamb disha me halka jhukaav.
-        double nx = -dy / dist, ny = dx / dist;
-        var bow = (rng.NextDouble() * 0.24 - 0.12) * dist;
-        var c1 = (X: from.X + dx * 0.3 + nx * bow, Y: from.Y + dy * 0.3 + ny * bow);
-        var c2 = (X: from.X + dx * 0.7 + nx * bow * 0.6, Y: from.Y + dy * 0.7 + ny * bow * 0.6);
-        // Lambi doori par kabhi-kabhi zara aage nikalna.
-        var overshoot = dist > 250 && rng.NextDouble() < 0.35;
-        var end = overshoot
-            ? (X: to.X + dx / dist * rng.Next(6, 14), Y: to.Y + dy / dist * rng.Next(6, 14))
-            : (X: (double)to.X, Y: (double)to.Y);
-        var perStep = (int)Math.Round(mt / steps);
-        for (var i = 1; i <= steps; i++)
-        {
-            var t = (double)i / steps;
-            var s = t * t * t * (10 - 15 * t + 6 * t * t); // minimum-jerk
-            var u = 1 - s;
-            var x = u * u * u * from.X + 3 * u * u * s * c1.X + 3 * u * s * s * c2.X + s * s * s * end.X;
-            var y = u * u * u * from.Y + 3 * u * u * s * c1.Y + 3 * u * s * s * c2.Y + s * s * s * end.Y;
-            var tremor = (1 - s) * 0.8;
-            x += NextGaussian(rng) * tremor;
-            y += NextGaussian(rng) * tremor;
-            list.Add((new Point((int)Math.Round(x), (int)Math.Round(y)), perStep));
-        }
-        if (overshoot)
-            for (var i = 1; i <= 5; i++)
-            {
-                var t = i / 5.0;
-                list.Add((new Point((int)Math.Round(end.X + (to.X - end.X) * t),
-                    (int)Math.Round(end.Y + (to.Y - end.Y) * t)), 14));
-            }
-        list.Add((to, rng.Next(40, 90))); // dabane se pehle zara thehrna
-        return list;
-    }
-
-    private static double NextGaussian(Random rng)
-    {
-        var u1 = 1.0 - rng.NextDouble();
-        var u2 = rng.NextDouble();
-        return Math.Sqrt(-2.0 * Math.Log(u1)) * Math.Cos(2 * Math.PI * u2);
     }
 }

@@ -31,7 +31,7 @@ public sealed class TrayApp : ApplicationContext
     private string _state = "offline";
     private readonly SynchronizationContext _ui;
     private int _activeCount;                 // chal rahe command (batch samet)
-    private bool _panelUserClosed;            // malik ne H/× se band kiya: khud wapas NA khule
+    private PanelGate _panelGate = new();     // v0.6.6: owner closed it (H/×/min) = stays closed, saved in config
     private System.Windows.Forms.Timer? _tailTimer; // kaam khatm ke 1.5s baad glow band
 
     public TrayApp(Config cfg)
@@ -39,6 +39,7 @@ public sealed class TrayApp : ApplicationContext
         _cfg = cfg;
         _ui = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
         _form = new MainForm(cfg, this);
+        _panelGate = new PanelGate(cfg.PanelUserClosed);
         _panel = new ActivityPanel(() => Working, () => _paused, TogglePause);
         _panel.Moved = pos => { _cfg.PanelX = pos.X; _cfg.PanelY = pos.Y; _cfg.Save(); };
         _panel.ReadOnlyState = () => _cfg.ReadOnly;
@@ -49,10 +50,10 @@ public sealed class TrayApp : ApplicationContext
             Log.Write($"sirf-dekhna: {(_cfg.ReadOnly ? "CHALU" : "BAND")}");
         };
         _panel.UpdateClicked = () => _ = UpdateFromPanel();
-        _panel.Minimized = () => { _panelUserClosed = true; if (!_floating.Visible) SetFloatingVisible(true); };
+        _panel.Minimized = () => { PanelClosedByOwner(); if (!_floating.Visible) SetFloatingVisible(true); };
         _panel.Closed = () =>
         {
-            _panelUserClosed = true;
+            PanelClosedByOwner();
             if (!_floating.Visible) SetFloatingVisible(true);
             _icon?.ShowBalloonTip(3500, "HarkDesktop", "Panel band hua, kaam background me chal raha hai. H button par click = panel wapas.", ToolTipIcon.Info);
         };
@@ -90,7 +91,7 @@ public sealed class TrayApp : ApplicationContext
             {
                 // H dabakar band kiya to band hi rahe — agent kaam shuru
                 // kare tab bhi khud na khule. Dobara H click = wapas.
-                if (_panel.Visible) { _panelUserClosed = true; _panel.Hide(); }
+                if (_panel.Visible) { PanelClosedByOwner(); _panel.Hide(); }
                 else ShowPanel();
             },
             onMoved: pos => { _cfg.FloatX = pos.X; _cfg.FloatY = pos.Y; _cfg.Save(); },
@@ -181,7 +182,6 @@ public sealed class TrayApp : ApplicationContext
                     _badges[a.Name] = badge = new AgentBadge(a.Name);
                     Own(badge);
                 }
-                badge.Place(r, a.Paused, a.Doing);
                 if (!_glows.TryGetValue(a.Name, out var glow))
                 {
                     _glows[a.Name] = glow = new WindowGlow();
@@ -192,16 +192,9 @@ public sealed class TrayApp : ApplicationContext
                     _stops[a.Name] = stop = new StopButton(a.Name);
                     Own(stop);
                 }
-                // Kinara AUR laal Stop button sirf saamne/front khidki par:
-                // tab saamne khula na ho to dono gayab (malik ki screenshot
-                // se pakka — background tab par ghera+Stop dikh raha tha).
-                if (!IsFront(h)) { glow.Stop(); stop.HideButton(); }
-                else
-                {
-                    if (a.Paused) glow.Stop();
-                    else glow.Track(h, $"{a.Name} kaam kar raha hai", Theme.AgentColor(a.Name));
-                    stop.Place(r, a.Paused);
-                }
+                // v0.6.6: border, red Stop AND name badge only on the window
+                // in front; on a background window/tab all three are hidden.
+                AgentOverlaySet.Apply(a.Name, h, r, a.Paused, a.Doing, IsFront(h), badge, glow, stop);
                 seen.Add(a.Name);
             }
             foreach (var (name, badge) in _badges)
@@ -414,11 +407,7 @@ public sealed class TrayApp : ApplicationContext
     // par kabhi nahi. Asli jagah UpdateAgentOverlays har agent ke liye
     // pakki karta hai; ye turant wala rasta hai command shuru hote hi.
     // Khidki saamne hai kya: foreground wahi ho ya usi ke andar ka hissa.
-    private static bool IsFront(IntPtr h)
-    {
-        var fg = Native.GetForegroundWindow();
-        return fg != IntPtr.Zero && (fg == h || GetAncestor(fg, 2) == h);
-    }
+    private static bool IsFront(IntPtr h) => AgentOverlaySet.IsFront(h);
 
     private void UpdateGlow()
     {
@@ -482,10 +471,18 @@ public sealed class TrayApp : ApplicationContext
     // to bilkul na khule. Malik khud khole (H/menu) to nishan saaf.
     public void ShowPanel(bool auto = false)
     {
-        if (auto && _panelUserClosed) return;
-        if (!auto) _panelUserClosed = false;
+        var wasClosed = _panelGate.UserClosed;
+        if (!_panelGate.ShouldShow(auto)) return;
+        if (wasClosed != _panelGate.UserClosed) { _cfg.PanelUserClosed = _panelGate.UserClosed; _cfg.Save(); }
         Point? saved = _cfg.PanelX >= 0 ? new Point(_cfg.PanelX, _cfg.PanelY) : null;
         _panel.ShowAt(saved);
+    }
+
+    private void PanelClosedByOwner()
+    {
+        _panelGate.ClosedByOwner();
+        _cfg.PanelUserClosed = true;
+        _cfg.Save();
     }
 
     private void RefreshVisuals()
