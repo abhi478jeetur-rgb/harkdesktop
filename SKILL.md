@@ -437,6 +437,69 @@ window par us agent ko Pause kar deta hai.
 "Hark: N agent kaam kar rahe · Sab roko" goli dikhti hai (click = Pause), aur
 har agent ki khidki ke upar uski apni "Roko" goli.
 
+## 6e. v0.6.6 — smooth cursor, verified clicks in Electron, direct route by default (read this)
+
+**Agent cursor.** Each agent has its own cursor overlay in its own colour
+(8 clearly different colours handed out in order, so two agents never share
+one; red is reserved for Stop) with a name pill. It glides on an eased arc
+(170–720 ms depending on distance, sampled by real time, ~180 fps on the CI
+runner, biggest frame step 13 px for a 770 px move), arrives, pauses 140 ms,
+then the click lands. The owner's real mouse never moves.
+
+**Clicks that land (Chrome, Edge, Electron apps like TalonClip, UWP).**
+`tap` runs a fixed ladder and checks every step:
+1. Wakes Chromium accessibility (WM_GETOBJECT to the window and its
+   `Chrome_RenderWidgetHostHWND`), then UIA: Invoke → LegacyIAccessible
+   DoDefaultAction → Toggle/Select/Expand. For `x y` or OCR `@o` taps the
+   element under the point is found with UIA ElementFromPoint. Text leaves
+   climb to the nearest control that has an action.
+2. Posted click to the deepest child window with its own client coordinates.
+3. Real foreground click — only with `--allow-foreground` (asks the owner on
+   the panel), respects leases/locks/owner-busy, and gives focus back to the
+   owner's window afterwards.
+A step counts only with evidence: the UI tree changed, a new window of the
+app opened, or pixels changed outside the clicked control (cells that change
+by themselves, like a caret, are ignored; a change only inside the control
+may be hover and is never counted for a mouse step).
+The answer has `verified`, `method`, `evidence` and `attempts`. If nothing
+was seen: `verified:false`, `code:"CLICK_NOT_VERIFIED"`, and the helper exits
+**5**. Then read the screen; do not repeat blindly. After a posted click ran
+in a normal Win32 window there is never an automatic second (real) click.
+`screen` on a Chromium window now wakes accessibility first, so Electron
+apps show their real buttons instead of an empty tree. `vclick` on Chromium
+uses the same ladder, background-only.
+
+**Owner rules (v0.6.5, now checked on the Windows runner).** Border, red
+Stop and the name badge show only on the agent's window while it is in
+front; in the background all three hide (one rule in `OverlayRules`, used
+by the app and the selftest). The owner's real clicks/typing in the agent's
+window are swallowed until they press the red Stop (Ctrl+Alt+P always
+works). If the owner closes the Live panel with H/×, it stays closed — agent
+work, permission prompts and app restarts do not reopen it (saved as
+`PanelUserClosed`); a permission prompt then shows only a tray balloon. The
+panel has a fixed size with inner scroll and no ghosting. Limit: a browser
+window is one window to Windows, so these rules apply per window, not per tab.
+
+**Direct route by default.** With no manual direct config, the PC (v0.6.6+)
+listens on its **Tailscale address only** (port 8791, random token, never
+0.0.0.0) and re-binds when Tailscale comes back. If Tailscale is off, the PC
+tries to bring it up (service start, then `tailscale up`; at most once per
+5 min; the outcome shows in `cmd <pc> direct_info`). The helper asks the PC
+for the address over the relay (`direct_info`), caches it in
+`~/.harkdesktop/direct-state.json` (mode 600), and sends commands direct.
+Read-only commands give up on the direct route after 10 s
+(`HARKDESKTOP_DIRECT_TIMEOUT`) and get the answer from the relay; writes keep
+their full timeout and, if the direct route breaks, go to the relay with the
+same `_rid` (the PC never runs one rid twice; a "duplicate" answer is
+unwrapped to the real result). A failed direct route is skipped for 2 min, so
+the next command does not wait again. `HARKDESKTOP_DIRECT=off` turns it off;
+`HARKDESKTOP_DIRECT=http://ip:port` + `HARKDESKTOP_DIRECT_TOKEN` still works.
+Over the direct route big answers come whole (no pieces needed).
+
+**Screenshots.** `screenshot <pc> --window "Title"` returns only that window
+(foreground or background), never the full screen. No target = primary
+screen; `--desktop` = all monitors.
+
 ## 7. Permission / toggle (user ke haath me)
 
 | Cheez | Kahan | Default |
@@ -507,7 +570,7 @@ alert dikhe to aage badhne se pehle screen dekho. Seedha raasta
 (badi file/screenshot tez). **Hybrid (v0.6.3, TcpListener v0.6.4):** direct rakha ho to helper
 pehle seedha raasta parakhta hai, fail/timeout par khud relay par gir
 jaata hai (wahi `_rid`, dohra kaam nahi); `board` me har agent ka
-`route` (direct/relay) dikhta hai. Na rakho to relay hi default hai.
+`route` (direct/relay) dikhta hai. **v0.6.6: direct is on by default (Tailscale, auto-discovered) — see section 6e.**
 **Notify:** `notify <pc> [--title ..] [--url https://..] <text>` — PC par
 Windows notification, click par URL khulta hai; malik chat me na ho tab
 jawab ki khabar ke liye, har baar nahi.

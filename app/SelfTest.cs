@@ -450,32 +450,40 @@ document.getElementById('count').addEventListener('click',e=>{n++;e.target.textC
 
         Check("v0.6.6 owner cannot click/type in the agent's window until red Stop (real hook live)", () =>
         {
-            WindowLeases.Reset();
+            // Own window for this check: earlier checks leave other (unpaused)
+            // agents targeting HarkSelfTest, which would rightly keep it blocked.
+            var hookClicks = 0;
+            using var win = new Form { Text = "HarkHookTest", Width = 260, Height = 140, StartPosition = FormStartPosition.Manual, Location = new Point(60, 420) };
+            var btn = new Button { Text = "Hook", Left = 20, Top = 20, Width = 120, Height = 32 };
+            btn.Click += (_, _) => hookClicks++;
+            win.Controls.Add(btn);
+            win.Show();
+            for (var i = 0; i < 6; i++) { Application.DoEvents(); Thread.Sleep(40); }
+            var wh = win.Handle;
             using var hook = new TakeoverHook(_ => { });
             using var stop = new StopButton("HookAgent");
-            stop.Place(new Rectangle(0, 0, 200, 200), false);
+            stop.Place(win.Bounds, false);
             lock (CommandHandler.OwnWindows) CommandHandler.OwnWindows.Add(stop.Handle);
             Cmd("plan", new JsonObject { ["_agent"] = "HookAgent", ["doing"] = "hook test" });
-            Agents.SetTarget("HookAgent", (long)formHandle, "HarkSelfTest");
-            var ownerBlocked = TakeoverHook.ShouldBlockOwnerInput(formHandle, injected: false);
-            var agentPasses = !TakeoverHook.ShouldBlockOwnerInput(formHandle, injected: true);
+            Agents.SetTarget("HookAgent", (long)wh, "HarkHookTest");
+            var ownerBlocked = TakeoverHook.ShouldBlockOwnerInput(wh, injected: false);
+            var agentPasses = !TakeoverHook.ShouldBlockOwnerInput(wh, injected: true);
             var stopPasses = !TakeoverHook.ShouldBlockOwnerInput(stop.Handle, injected: false);
             var otherPasses = !TakeoverHook.ShouldBlockOwnerInput(front.Handle, injected: false);
             // The agent's own (injected) real click must still reach the window with the hook live.
-            var before = 0; form.Invoke(() => before = form.Clicks);
-            Rectangle br = Rectangle.Empty; form.Invoke(() => br = form.Btn.RectangleToScreen(form.Btn.ClientRectangle));
+            var br = btn.RectangleToScreen(btn.ClientRectangle);
             Input.Click(br.Left + br.Width / 2, br.Top + br.Height / 2);
-            for (var i = 0; i < 6; i++) { Application.DoEvents(); Thread.Sleep(50); }
-            var after = 0; form.Invoke(() => after = form.Clicks);
+            for (var i = 0; i < 8; i++) { Application.DoEvents(); Thread.Sleep(50); }
             Agents.SetPaused("HookAgent", true);
-            var freeAfterStop = !TakeoverHook.ShouldBlockOwnerInput(formHandle, injected: false);
+            var freeAfterStop = !TakeoverHook.ShouldBlockOwnerInput(wh, injected: false);
             Agents.SetPaused("HookAgent", false);
             Agents.SetTarget("HookAgent", 0, "");
             lock (CommandHandler.OwnWindows) CommandHandler.OwnWindows.Remove(stop.Handle);
             stop.HideButton();
+            win.Close();
             FocusGuard.Bring(front.Handle);
-            var ok = hook.Active && ownerBlocked && agentPasses && stopPasses && otherPasses && after == before + 1 && freeAfterStop;
-            return (ok, $"hook live={hook.Active}, owner blocked={ownerBlocked}, agent injected passes={agentPasses} (clicks {before}->{after}), " +
+            var ok = hook.Active && ownerBlocked && agentPasses && stopPasses && otherPasses && hookClicks == 1 && freeAfterStop;
+            return (ok, $"hook live={hook.Active}, owner blocked={ownerBlocked}, agent injected passes={agentPasses} (clicks={hookClicks}), " +
                         $"Stop passes={stopPasses}, other window free={otherPasses}, free after Stop={freeAfterStop}. " +
                         "Note: a real non-injected owner click cannot be generated on CI.");
         });
