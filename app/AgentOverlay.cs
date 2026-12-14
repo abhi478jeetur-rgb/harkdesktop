@@ -47,6 +47,29 @@ public abstract class PillForm : LayeredForm
     }
 }
 
+// v0.6.6: one place that applies the owner's overlay rule (OverlayRules)
+// to an agent's badge, border and Stop button. TrayApp and the selftest
+// both call this, so the selftest checks the real code path.
+public static class AgentOverlaySet
+{
+    [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr h, uint flags);
+
+    public static bool IsFront(IntPtr h)
+    {
+        var fg = Native.GetForegroundWindow();
+        return fg != IntPtr.Zero && h != IntPtr.Zero && (fg == h || GetAncestor(fg, 2) == h);
+    }
+
+    public static void Apply(string agent, IntPtr h, Rectangle r, bool paused, string doing, bool front,
+        AgentBadge badge, WindowGlow glow, StopButton stop)
+    {
+        var (border, showStop, showBadge) = OverlayRules.For(front, paused);
+        if (showBadge) badge.Place(r, paused, doing); else if (badge.Visible) badge.Hide();
+        if (border) glow.Track(h, $"{agent} kaam kar raha hai", Theme.AgentColor(agent)); else glow.Stop();
+        if (showStop) stop.Place(r, paused); else stop.HideButton();
+    }
+}
+
 public sealed class AgentBadge : PillForm
 {
     public string Agent { get; }
@@ -265,6 +288,13 @@ public sealed class TakeoverHook : IDisposable
 
     public bool Active => _hook != IntPtr.Zero;
 
+    // v0.6.6: the single decision both hooks use (selftest calls it with
+    // real windows). The owner's real (non-injected) click/type/wheel on a
+    // window an unpaused agent works in is swallowed; HarkDesktop's own
+    // windows (red Stop, panel) and the agent's injected input always pass.
+    public static bool ShouldBlockOwnerInput(IntPtr root, bool injected) =>
+        !injected && root != IntPtr.Zero && !CommandHandler.IsOwnWindow(root) && AgentGuard.BlockedAgent(root) != null;
+
     private IntPtr MouseCallback(int code, IntPtr w, IntPtr l)
     {
         try
@@ -277,13 +307,9 @@ public sealed class TakeoverHook : IDisposable
                 var info = Marshal.PtrToStructure<MsLl>(l);
                 var injected = (info.Flags & 0x1) != 0;
                 var top = GetAncestor(WindowFromPoint(info.Pt), 2); // GA_ROOT
-                if (!injected && !CommandHandler.IsOwnWindow(top))
-                {
-                    // Agent wali khidki: malik ka click roko (Stop button
-                    // apni khidki hai, wahan click hamesha chalega).
-                    if (AgentGuard.BlockedAgent(top) != null) return (IntPtr)1;
-                    if (msg is 0x0201 or 0x0204 or 0x0207 or 0x020A) OwnerActivity.Note();
-                }
+                if (ShouldBlockOwnerInput(top, injected)) return (IntPtr)1;
+                if (!injected && !CommandHandler.IsOwnWindow(top) && msg is 0x0201 or 0x0204 or 0x0207 or 0x020A)
+                    OwnerActivity.Note();
             }
         }
         catch { }
@@ -300,17 +326,12 @@ public sealed class TakeoverHook : IDisposable
                 var info = Marshal.PtrToStructure<KbLl>(l);
                 var injected = (info.Flags & 0x10) != 0; // LLKHF_INJECTED
                 var fg = Native.GetForegroundWindow();
-                if (!injected && !CommandHandler.IsOwnWindow(fg))
-                {
-                    var root = GetAncestor(fg, 2);
-                    // Ctrl+Alt+P = sab Pause, hamesha khula raasta.
-                    var hotkey = info.Vk == 0x50
-                        && (GetAsyncKeyState(0x11) & 0x8000) != 0
-                        && (GetAsyncKeyState(0x12) & 0x8000) != 0;
-                    if (!hotkey && AgentGuard.BlockedAgent(root) != null)
-                        return (IntPtr)1; // agent wali khidki me type roko
-                    if (msg is 0x0100 or 0x0104) OwnerActivity.Note();
-                }
+                // Ctrl+Alt+P = pause all, always open.
+                var hotkey = info.Vk == 0x50
+                    && (GetAsyncKeyState(0x11) & 0x8000) != 0
+                    && (GetAsyncKeyState(0x12) & 0x8000) != 0;
+                if (!hotkey && ShouldBlockOwnerInput(GetAncestor(fg, 2), injected)) return (IntPtr)1;
+                if (!injected && !CommandHandler.IsOwnWindow(fg) && msg is 0x0100 or 0x0104) OwnerActivity.Note();
             }
         }
         catch { }

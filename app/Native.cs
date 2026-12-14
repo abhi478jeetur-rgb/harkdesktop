@@ -177,6 +177,9 @@ public static class Native
         return sb.ToString();
     }
 
+    [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr h, uint flags);
+    public static IntPtr GetAncestorRoot(IntPtr h) => h == IntPtr.Zero ? IntPtr.Zero : GetAncestor(h, 2);
+
     public static List<IntPtr> ChildWindows(IntPtr parent, string className)
     {
         var list = new List<IntPtr>();
@@ -322,13 +325,17 @@ public static class BackgroundInput
     // Virtual click: child handle par WM_LBUTTONDOWN/UP. Asli cursor nahi
     // hilta, focus nahi chhinta. Ok=true ka matlab sirf "sandesh gaya" hai —
     // asar hua ya nahi, bulane wala screen padh kar jaanche (verified).
+    // v0.6.6: allowChromium = the click engine posts to the Chromium child
+    // (Chrome_RenderWidgetHostHWND) with its own client coords and then
+    // checks the screen itself; Chromium often ignores it, which the check
+    // reports honestly.
     public static (bool Ok, string Why, string ChildClass) ClickEx(
-        IntPtr root, int screenX, int screenY, bool right)
+        IntPtr root, int screenX, int screenY, bool right, bool allowChromium = false)
     {
-        if (IsChromium(root))
+        if (IsChromium(root) && !allowChromium)
             return (false, "Chromium/Electron window posted click nahi maanti", ClassName(root));
         var target = DeepestChild(root, screenX, screenY);
-        if (IsChromium(target))
+        if (IsChromium(target) && !allowChromium)
             return (false, "andar Chromium hissa hai — posted click nahi maanega", ClassName(target));
         var pt = new System.Drawing.Point(screenX, screenY);
         ScreenToClient(target, ref pt);

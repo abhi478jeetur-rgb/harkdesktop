@@ -23,6 +23,7 @@ public sealed class Config : IRelayIdentity
     public bool ReadOnly { get; set; }             // sirf-dekhna: control band
     public List<string> BlockedAgents { get; set; } = new();
     public bool PanelAuto { get; set; } = true;    // kaam shuru hote hi Live panel khud khule
+    public bool PanelUserClosed { get; set; }    // v0.6.6: owner closed the panel with H; survives restart
     public int PanelX { get; set; } = -1;
     public int PanelY { get; set; } = -1;
     public List<string> AllowedFolders { get; set; } = new();
@@ -30,6 +31,9 @@ public sealed class Config : IRelayIdentity
     // Chalu karna ho to DirectPort (jaise 8791) + DirectBind (Tailscale IP
     // ya 127.0.0.1) + DirectToken rakho; helper me HARKDESKTOP_DIRECT.
     public int DirectPort { get; set; }
+    // v0.6.6: true (default) = with no DirectPort set, open the direct route
+    // on the Tailscale address, port 8791, with a random token.
+    public bool DirectAuto { get; set; } = true;
     public string DirectBind { get; set; } = "127.0.0.1";
     public string DirectToken { get; set; } = "";
 

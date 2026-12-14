@@ -119,7 +119,9 @@ bhi de sakte ho.
 <pc> PC ka naam ya device_id, dono chalega.
 Sirf Python stdlib istemal hota hai.
 Exit code: 0 theek, 1 galti, 2 istemal/config ki galti,
-3 wait/batch ka ummeed wala natija nahi mila.
+3 wait/batch ka ummeed wala natija nahi mila,
+4 write outcome unknown (read the screen first),
+5 click sent but NOT verified (no effect seen; do not blindly repeat).
 """
 
 import base64
@@ -145,15 +147,106 @@ def fail(message, code=1):
     raise SystemExit(code)
 
 
-def _direct():
-    """Seedha raasta (Tailscale/LAN) config ho to (url, token), warna None."""
+def _direct_env():
+    """Direct route set by hand: HARKDESKTOP_DIRECT=http://<tailscale-ip>:<port>
+    (+ HARKDESKTOP_DIRECT_TOKEN). "off" turns the direct route off."""
     direct = os.environ.get("HARKDESKTOP_DIRECT", "").strip().rstrip("/")
-    if not direct:
+    if not direct or direct.lower() in ("auto", "off", "0", "no"):
         return None
     token = os.environ.get("HARKDESKTOP_DIRECT_TOKEN", "").strip()
     if not token:
-        fail("HARKDESKTOP_DIRECT ke saath HARKDESKTOP_DIRECT_TOKEN bhi rakho", 2)
+        fail("HARKDESKTOP_DIRECT needs HARKDESKTOP_DIRECT_TOKEN too", 2)
     return direct, token
+
+
+def _direct_off():
+    return os.environ.get("HARKDESKTOP_DIRECT", "").strip().lower() in ("off", "0", "no")
+
+
+# v0.6.6: direct route by default. The PC (v0.6.6+) listens on its Tailscale
+# address and tells the helper how to reach it (`direct_info`, over the
+# authenticated relay). The answer is cached per PC, and so is a failure:
+# a direct route that failed or was slow is skipped for DIRECT_DOWN_S, so a
+# new helper process does not pay the timeout again.
+DIRECT_STATE = os.path.join(os.path.expanduser(os.environ.get("HARKDESKTOP_HOME", "~/.harkdesktop")), "direct-state.json")
+DIRECT_DOWN_S = 120
+DIRECT_INFO_TTL_S = 6 * 3600
+DIRECT_READ_TIMEOUT_S = float(os.environ.get("HARKDESKTOP_DIRECT_TIMEOUT", "10"))
+
+
+def _state_load():
+    try:
+        with open(DIRECT_STATE) as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _state_save(state):
+    try:
+        os.makedirs(os.path.dirname(DIRECT_STATE), exist_ok=True)
+        tmp = DIRECT_STATE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(state, f)
+        os.chmod(tmp, 0o600)  # holds the direct token
+        os.replace(tmp, DIRECT_STATE)
+    except OSError:
+        pass
+
+
+def _state_update(device, **fields):
+    state = _state_load()
+    entry = state.get(device) or {}
+    entry.update(fields)
+    state[device] = entry
+    _state_save(state)
+    return entry
+
+
+def mark_direct_down(device, why):
+    if device:
+        _state_update(device, down_until=time.time() + DIRECT_DOWN_S, last_error=str(why)[:200])
+
+
+def _direct_for(device):
+    """(url, token) to try for this PC right now, or None (use the relay)."""
+    env = _direct_env()
+    if env is not None:
+        if device and (_state_load().get(device) or {}).get("down_until", 0) > time.time():
+            return None
+        return env
+    if _direct_off() or not device or _relay(required=False) is None:
+        return None
+    entry = _state_load().get(device) or {}
+    now = time.time()
+    if entry.get("down_until", 0) > now:
+        return None
+    if now - entry.get("fetched", 0) > (DIRECT_INFO_TTL_S if entry.get("url") else 600):
+        entry = _fetch_direct_info(device)
+    if not entry.get("url") or not entry.get("token"):
+        return None
+    return entry["url"].rstrip("/"), entry["token"]
+
+
+def _fetch_direct_info(device):
+    relay = _relay(required=False)
+    info = {}
+    try:
+        body = {"device": device, "cmd": "direct_info", "args": {"_agent": AGENT, "_route": "relay"}}
+        status, data = _raw_request(relay, "POST", "/command", body, 8)
+        if status == 200 and data.get("ok") and isinstance(data.get("result"), dict):
+            info = data["result"]
+    except TransportError:
+        pass
+    url = info.get("url") if info.get("listening") else None
+    return _state_update(device, url=url, token=info.get("token") if url else None,
+                         tailscale=info.get("tailscale"), fetched=time.time())
+
+
+def _direct():
+    """Back-compat: the hand-set direct route (or None)."""
+    return _direct_env()
 
 
 def _relay(required=True):
@@ -188,41 +281,19 @@ def config():
     return _relay(required=False) or _direct() or _relay()
 
 
-_ROUTE = None  # "direct" | "relay" — ek baar parakh kar tay, fail par badalta hai
+_LAST_ROUTE = "relay"
 
 
 def route_choice():
-    """Hybrid: seedha raasta rakha ho to pehle use parakho (3s health);
-    chale to wahi, na chale to relay. Default (direct nahi) = relay."""
-    global _ROUTE
-    if _ROUTE is not None:
-        return _ROUTE
-    direct = _direct()
-    if direct is None:
-        _ROUTE = "relay"
-        return _ROUTE
-    try:
-        status, _ = _raw_request(direct, "GET", "/health", None, 3)
-        if status == 200:
-            _ROUTE = "direct"
-            print("raasta: seedha (Tailscale) — tez wala chala", file=sys.stderr)
-            return _ROUTE
-        raise TransportError(f"direct health HTTP {status}")
-    except TransportError as e:
-        if _relay(required=False) is None:
-            _ROUTE = "direct"  # relay hai hi nahi, seedha hi ek raasta
-            return _ROUTE
-        _ROUTE = "relay"
-        STATS["route_switches"] += 1
-        print(f"seedha raasta nahi chala ({e}) — relay par gir gaya", file=sys.stderr)
-        return _ROUTE
+    """Route the last command used ("direct" or "relay"), for the board."""
+    return _LAST_ROUTE
 
 
 class TransportError(Exception):
     """Relay se judav beech me toota — jawab aaya hi nahi (ya adhoora aaya)."""
 
 
-VERSION = "0.6.4"
+VERSION = "0.6.6"
 STATS = {"requests": 0, "transport_errors": 0, "pieces": 0, "piece_retries": 0,
          "piece_splits": 0, "read_retries": 0, "outcome_checks": 0, "resent_same_rid": 0,
          "route_direct": 0, "route_relay": 0, "route_switches": 0}
@@ -302,40 +373,60 @@ def _raw_request(base_token, method, path, body=None, timeout_s=45):
         raise TransportError(f"judav toota: {e!r}")
 
 
+def _with_route(body, route):
+    if not isinstance(body, dict) or not isinstance(body.get("args"), dict):
+        return body
+    args = {**body["args"], "_route": route}
+    out = {**body, "args": args}
+    if route == "direct":
+        out.pop("pieces", None)
+        if args.get("_pieces"):
+            args["_pieces"] = "direct"  # direct route is not cut: whole answer at once
+    return out
+
+
 def _request_once(method, path, body=None, timeout_s=45):
-    """Hybrid raasta: /command seedha (Tailscale) pehle, fail/timeout par
-    khud relay. Likhne wala command bhi surakshit hai — wahi _rid jaata
-    hai, PC wahi rid dobara nahi chalata. Baaki raaste (devices/files/
-    routes/result-piece) relay ke hi hain."""
-    global _ROUTE
-    direct = _direct()
-    if direct is not None and path in ("/command", "/health") and route_choice() == "direct":
+    """Direct (Tailscale) first for /command, then the relay.
+    Read-only commands get a short direct timeout and fall back to the relay
+    when the direct route is slow or down (safe: nothing changes on the PC).
+    Write commands keep their full timeout; if the direct route breaks they go
+    to the relay with the SAME _rid, and the PC never runs one rid twice."""
+    global _LAST_ROUTE
+    device = body.get("device") if isinstance(body, dict) else None
+    relay = _relay(required=False)
+    direct = _direct_for(device) if path == "/command" else None
+    if direct is None and relay is None and path == "/command":
+        direct = _direct_env()
+    if direct is not None:
+        cmd = body.get("cmd") if isinstance(body, dict) else None
+        read_only = cmd in READ_ONLY_CMDS
+        t = min(timeout_s, DIRECT_READ_TIMEOUT_S) if (read_only and relay is not None
+                                                     and timeout_s <= 45) else timeout_s
         try:
-            status, data = _raw_request(direct, method, path, body, timeout_s)
-            if status == 401 and _relay(required=False) is not None:
-                raise TransportError("direct token galat (401)")
+            started = time.time()
+            status, data = _raw_request(direct, method, path, _with_route(body, "direct"), t)
+            if status == 401 and relay is not None:
+                raise TransportError("direct token rejected (401) -- PC token changed")
             STATS["route_direct"] += 1
+            _LAST_ROUTE = "direct"
+            if device:
+                _state_update(device, last_ok=time.time(), last_ms=int((time.time() - started) * 1000))
             return status, data
         except TransportError as e:
-            relay = _relay(required=False)
             if relay is None:
                 raise
-            _ROUTE = "relay"
+            mark_direct_down(device, e)
+            if device and _direct_env() is None:
+                _state_update(device, fetched=0)  # ask the PC again next time (IP/token may have changed)
             STATS["route_switches"] += 1
-            print(f"seedha raasta fail ({e}) — relay par gir gaya, wahi command wahi rid se",
-                  file=sys.stderr)
-            if isinstance(body, dict) and isinstance(body.get("args"), dict):
-                body = {**body, "args": {**body["args"], "_route": "relay"}}
-            STATS["route_relay"] += 1
-            return _raw_request(relay, method, path, body, timeout_s)
-    relay = _relay(required=False)
+            print(f"direct route failed ({e}) -- using the relay"
+                  + (" (same _rid, the PC never runs it twice)" if not read_only else ""), file=sys.stderr)
     if relay is None:
-        if direct is not None and path in ("/command", "/health"):
-            STATS["route_direct"] += 1
-            return _raw_request(direct, method, path, body, timeout_s)
-        fail("ye raasta relay maangta hai — HARKDESKTOP_RELAY set karo", 2)
+        fail("this needs the relay -- set HARKDESKTOP_RELAY", 2)
     STATS["route_relay"] += 1
-    return _raw_request(relay, method, path, body, timeout_s)
+    _LAST_ROUTE = "relay"
+    return _raw_request(relay, method, path, _with_route(body, "relay"), timeout_s)
+
 
 def _parse_json(raw, status, fallback_error=None, strict=False):
     try:
@@ -402,7 +493,7 @@ def print_json(value):
 # (unke liye _rid + outcome).
 READ_ONLY_CMDS = {"screen", "windows", "status", "screenshot", "list_files",
                   "screenshot_chunk", "outcome", "wait_for", "plan", "file_info",
-                  "map", "piece", "board", "agents"}
+                  "map", "piece", "board", "agents", "direct_info"}
 AGENT = os.environ.get("HARKDESKTOP_AGENT", "Hark")
 
 
@@ -532,7 +623,6 @@ def send_command(device, cmd, args, timeout_ms=None):
 def _body(device, cmd, args, timeout_ms=None):
     args = dict(args or {})
     args.setdefault("_agent", AGENT)
-    args["_route"] = route_choice()
     body = {"device": device, "cmd": cmd, "args": args}
     if "result-pieces" in relay_features():
         args.setdefault("_pieces", "relay")  # relay khud rakhega; PC sirf bahut bada ho tab
@@ -567,7 +657,24 @@ def _send_command(device, cmd, args, timeout_ms=None):
               file=sys.stderr)
         return _recover_write(device, body, rid, timeout_s)
     ensure_ok(status, data, device)
-    return data.get("result")
+    res = data.get("result")
+    # v0.6.6: after a direct->relay switch the PC may still be running the
+    # first copy; it answers "duplicate, running". Wait for the real result.
+    if isinstance(res, dict) and res.get("duplicate") and res.get("outcome") == "sent":
+        print("the PC had already run this command (same _rid) -- result from its memory, not run again",
+              file=sys.stderr)
+        return _unwrap(device, res.get("result"))
+    if isinstance(res, dict) and res.get("duplicate") and res.get("outcome") == "failed":
+        fail(f"command failed on the PC: {res.get('error')}")
+    if isinstance(res, dict) and res.get("duplicate") and res.get("outcome") == "running":
+        verdict = check_outcome(device, rid, time.time() + max(20, timeout_s))
+        if verdict.get("outcome") == "sent":
+            return verdict.get("result")
+        print_json(verdict)
+        if verdict.get("outcome") == "failed":
+            fail(f"command failed on the PC: {verdict.get('error')}")
+        raise SystemExit(4)
+    return res
 
 
 def _recover_write(device, body, rid, timeout_s):
@@ -732,27 +839,36 @@ def cmd_screen(args):
     print_json(send_command(args[0], "screen", target))
 
 
+def _print_click(result):
+    """v0.6.6: a click is "done" only with evidence. verified=false -> exit 5
+    (the click was sent but no effect was seen; read the screen, do not
+    blindly repeat it)."""
+    print_json(result)
+    if isinstance(result, dict) and result.get("verified") is False:
+        print(f"click NOT verified ({result.get('evidence')}): {result.get('note', '')}", file=sys.stderr)
+        raise SystemExit(5)
+
+
 def cmd_tap(args):
-    need(args, 2, 'tap <pc> @e12 | tap <pc> --text "Save" | tap <pc> <x> <y>')
+    need(args, 2, 'tap <pc> @e12 | tap <pc> --text "Save" | tap <pc> <x> <y> [--allow-foreground]')
     device = args[0]
     target, rest = extract_target(args[1:])
     if not rest:
         fail('tap ke liye @e12, --text "Save", ya x y chahiye', 2)
     if rest[0] == "--text":
         need(rest, 2, 'tap <pc> --text "Save"')
-        print_json(send_command(device, "tap",
-                                {**target, "text": " ".join(rest[1:])}))
+        _print_click(send_command(device, "tap", {**target, "text": " ".join(rest[1:])}))
         return
     if rest[0].startswith("@") or (rest[0].startswith("e") and rest[0][1:].isdigit()):
         ref = rest[0] if rest[0].startswith("@") else "@" + rest[0]
-        print_json(send_command(device, "tap", {**target, "ref": ref}))
+        _print_click(send_command(device, "tap", {**target, "ref": ref}))
         return
     need(rest, 2, "tap <pc> <x> <y>")
     try:
         x, y = int(rest[0]), int(rest[1])
     except ValueError:
         fail("tap ke liye @e12 jaisa ref, --text, ya x y ank chahiye", 2)
-    print_json(send_command(device, "tap", {**target, "x": x, "y": y}))
+    _print_click(send_command(device, "tap", {**target, "x": x, "y": y}))
 
 
 def cmd_type(args):

@@ -79,6 +79,7 @@ public static class BigStore
     {
         var mode = PiecesMode(piecesFlag);
         if (mode == null) return result;
+        if (mode == "direct") return result; // v0.6.6: direct route is not cut, send whole
         var json = result.ToJsonString();
         var limit = mode == "relay" ? RelayInlineLimit : InlineLimit;
         return Encoding.UTF8.GetByteCount(json) <= limit ? result : Wrap(json);
@@ -88,7 +89,7 @@ public static class BigStore
     {
         if (flag is not JsonValue v) return null;
         if (v.TryGetValue<bool>(out var b)) return b ? "pc" : null;
-        if (v.TryGetValue<string>(out var s)) return s == "relay" ? "relay" : s is "true" or "pc" ? "pc" : null;
+        if (v.TryGetValue<string>(out var s)) return s == "relay" ? "relay" : s == "direct" ? "direct" : s is "true" or "pc" ? "pc" : null;
         return null;
     }
 

@@ -33,6 +33,8 @@ jobs:
           python tests/sim/run_sim.py --fakepc fakepc/FakePc.dll --drop 0.5 --port 8787 > sim-pc.json; cat sim-pc.json
           python tests/sim/run_sim.py --fakepc fakepc/FakePc.dll --drop 0.8 --port 8788 > sim-pc-80.json; cat sim-pc-80.json
           python tests/sim/run_sim.py --fakepc fakepc/FakePc.dll --relay-pieces --port 8789 > sim-relay.json; cat sim-relay.json
+      - name: v0.6.6 direct route + relay fallback (real helper, fake relay/direct)
+        run: python tests/sim/test_direct.py > sim-direct.json; s=$?; cat sim-direct.json; exit $s
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -92,4 +94,4 @@ jobs:
         run: |
           gh release create $env:GITHUB_REF_NAME HarkDesktop-win-x64.zip HarkDesktop-win-x64.zip.sha256 selftest.json `
             --title "HarkDesktop $env:GITHUB_REF_NAME" `
-            --notes "v0.6: relay ka bada jawab ab gine hue tukdon me (har tukde ka sha256, gira tukda hi dobara) — screenshot/screen/shell kabhi beech me nahi toot-te; 5 agent saath (har agent ka apna panel hissa, apni lease, saajha board, malik ek agent ko rok sake); focus/type jaanch ke saath; OCR ref tap se pehle dobara jaanch; UWP andar ka app; khidki sajana; poore desktop ki tasveer. Windows tray app: zip kholo, HarkDesktop.exe chalao, screen par dikha 6-ank jodi-code agent ko batao (Copy button bhi hai). NAYA v0.4: panel se ek-click Update, agent ka apna insaan-jaisa cursor (aapka cursor nahi hilta), panel par Haan/Na ijazat + 10 min lease, sirf-dekhna mode, tukdon me screenshot, outcome pakka (duplicate-rok), file aana-jaana resume ke saath, selftest. v0.3: Hark Live panel (abhi kya, kahaan, kya nahi, aage ki soch, tools) aur kaam wali window ke chaaron taraf chalti neeli roshni. Agent kaam kare to screen kinaare neela glow, click/type par gol nishaan, floating button se ek click me Pause. Background chaal: naam di window par bina focus/cursor chhine kaam. PowerShell ijazat default band hai. SmartScreen chetaavni aaye to More info -> Run anyway (app abhi unsigned hai). Poora setup guide repo ki SKILL.md me hai."
+            --notes "v0.6.6: smooth agent cursor (eased glide, pause before click, distinct colour per agent); verified clicks in Chrome/Edge/Electron (wakes Chromium accessibility, UIA Invoke/DefaultAction, posted click to the Chromium child, permission-gated foreground fallback that gives focus back) with honest verified=true/false; border, red Stop and name badge only on the front window; panel closed with H stays closed (also after restart); direct Tailscale route on by default with automatic relay fallback and Tailscale auto-start; screenshot --window returns only that window. Unzip, run HarkDesktop.exe, give the 6-digit pairing code to the agent. Full guide: SKILL.md in the repo."
