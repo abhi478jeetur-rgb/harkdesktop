@@ -33,6 +33,8 @@ jobs:
           python tests/sim/run_sim.py --fakepc fakepc/FakePc.dll --drop 0.5 --port 8787 > sim-pc.json; cat sim-pc.json
           python tests/sim/run_sim.py --fakepc fakepc/FakePc.dll --drop 0.8 --port 8788 > sim-pc-80.json; cat sim-pc-80.json
           python tests/sim/run_sim.py --fakepc fakepc/FakePc.dll --relay-pieces --port 8789 > sim-relay.json; cat sim-relay.json
+      - name: v0.6.6 direct route + relay fallback (real helper, fake relay/direct)
+        run: python tests/sim/test_direct.py > sim-direct.json; s=$?; cat sim-direct.json; exit $s
       - uses: actions/upload-artifact@v4
         if: always()
         with:

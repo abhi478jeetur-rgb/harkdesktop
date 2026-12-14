@@ -97,6 +97,8 @@ public sealed class CommandHandler : ICommandExecutor
         // seedhe raaste se aaya status board par relay jaisa dikhta tha.
         if (args["_route"]?.GetValue<string>() is { } earlyRoute) Agents.SetRoute(agent, earlyRoute);
         if (cmd == "status") return Status(agent);
+        // v0.6.6: how to reach this PC directly (Tailscale), for the helper.
+        if (cmd == "direct_info") return DirectServer.Info(withToken: true);
         if (cmd is "board" or "agents")
         {
             if (args["note"]?.GetValue<string>() is { Length: > 0 } note)

@@ -43,6 +43,18 @@ document.getElementById('count').addEventListener('click',e=>{n++;e.target.textC
 </script></body></html>
 """;
 
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern IntPtr GetDC(IntPtr h);
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern int ReleaseDC(IntPtr h, IntPtr dc);
+    [System.Runtime.InteropServices.DllImport("gdi32.dll")] private static extern bool BitBlt(IntPtr dst, int x, int y, int w, int h, IntPtr src, int sx, int sy, uint rop);
+
+    private static void ScreenGrab(Graphics g, int x, int y, int w, int h)
+    {
+        var screen = GetDC(IntPtr.Zero);
+        var dst = g.GetHdc();
+        try { BitBlt(dst, 0, 0, w, h, screen, x, y, 0x00CC0020 | 0x40000000); }
+        finally { g.ReleaseHdc(dst); ReleaseDC(IntPtr.Zero, screen); }
+    }
+
     private static readonly JsonArray Results = new();
     private static int _fail;
 
@@ -256,7 +268,7 @@ document.getElementById('count').addEventListener('click',e=>{n++;e.target.textC
             int Count(Point at, Color c)
             {
                 using var b = new Bitmap(60, 40);
-                using (var g = Graphics.FromImage(b)) g.CopyFromScreen(at.X - 4, at.Y - 3, 0, 0, b.Size, CopyPixelOperation.SourceCopy | CopyPixelOperation.CaptureBlt);
+                using (var g = Graphics.FromImage(b)) ScreenGrab(g, at.X - 4, at.Y - 3, b.Width, b.Height); // CAPTUREBLT: includes layered windows
                 var n = 0;
                 for (var y = 0; y < b.Height; y++)
                     for (var x = 0; x < b.Width; x++)
@@ -438,6 +450,7 @@ document.getElementById('count').addEventListener('click',e=>{n++;e.target.textC
 
         Check("v0.6.6 owner cannot click/type in the agent's window until red Stop (real hook live)", () =>
         {
+            WindowLeases.Reset();
             using var hook = new TakeoverHook(_ => { });
             using var stop = new StopButton("HookAgent");
             stop.Place(new Rectangle(0, 0, 200, 200), false);
@@ -613,6 +626,22 @@ document.getElementById('count').addEventListener('click',e=>{n++;e.target.textC
                     && text.Contains(Program.Version)
                     && (int)badResp.StatusCode == 401 && route == "direct",
                 $"health ok, command {(int)resp.StatusCode}, galat token {(int)badResp.StatusCode}, route={route}");
+        });
+
+        Check("v0.6.6 direct route auto mode: honest Tailscale state, never opens on 0.0.0.0", () =>
+        {
+            var acfg = new Config { Name = "selftest-auto", DirectPort = 0, DirectAuto = true, DirectToken = "auto-selftest" };
+            DirectServer.Start(acfg, handler);
+            DirectServer.AutoTick(acfg, handler);
+            var info = Cmd("direct_info", new JsonObject());
+            var ts = info["tailscale"]?.GetValue<string>();
+            var listening = info["listening"]?.GetValue<bool>() == true;
+            var bound = info["bound"]?.GetValue<string>() ?? "";
+            var anyOpen = false;
+            try { using var c = new System.Net.Sockets.TcpClient(); anyOpen = c.ConnectAsync("127.0.0.1", DirectServer.AutoPort).Wait(800) && c.Connected; } catch { }
+            var ok = info["mode"]?.GetValue<string>() == "auto" && !bound.StartsWith("0.0.0.0") && !anyOpen
+                     && (ts == "up" ? listening : !listening && info["token"] == null);
+            return (ok, $"tailscale={ts}, listening={listening}, bound=\"{bound}\", 127.0.0.1:{DirectServer.AutoPort} open={anyOpen}, last start try=\"{info["tailscale_last_start"]}\"");
         });
 
         Check("v0.6.4 task list: plan se panel/board tak, tick ginti sahi", () =>
@@ -793,17 +822,18 @@ document.getElementById('count').addEventListener('click',e=>{n++;e.target.textC
                 $"({x},{y}) verified={r["verified"]}, method={r["method"]}, evidence={r["evidence"]}, title=\"{title}\"");
         });
 
-        Check("v0.6.6 Chromium tap on empty space: honest verified=false, no fake success", () =>
+        Check("v0.6.6 tap with no effect: honest verified=false + CLICK_NOT_VERIFIED, no fake success, no second click", () =>
         {
-            if (chromeWin == IntPtr.Zero) throw new SkipException("no Chromium window");
-            Native.GetWindowRectPublic(chromeWin, out var wr);
+            Rectangle fr = Rectangle.Empty; form.Invoke(() => fr = form.Bounds);
             FocusGuard.Bring(front.Handle);
-            var titleBefore = Native.WindowTitle(chromeWin);
-            var r = Cmd("tap", new JsonObject { ["window"] = "HarkChromeTest", ["x"] = wr.Right - 30, ["y"] = wr.Bottom - 30, ["_agent"] = "ChromeAgent" });
+            var clicksBefore = 0; form.Invoke(() => clicksBefore = form.Clicks);
+            var r = Cmd("tap", W(new JsonObject { ["x"] = fr.Right - 40, ["y"] = fr.Bottom - 40, ["_agent"] = "HonestAgent", ["allow_foreground"] = true }));
             WindowLeases.Reset();
-            var same = Native.WindowTitle(chromeWin) == titleBefore;
-            return (r["verified"]?.GetValue<bool>() == false && r["code"]?.GetValue<string>() == "CLICK_NOT_VERIFIED" && same,
-                $"verified={r["verified"]}, code={r["code"]}, evidence={r["evidence"]}, attempts={r["attempts"]?.ToJsonString()}");
+            var clicksAfter = 0; form.Invoke(() => clicksAfter = form.Clicks);
+            var methods = (r["attempts"] as JsonArray)?.Where(a => a!["ran"]!.GetValue<bool>()).Select(a => a!["method"]!.GetValue<string>()).ToList() ?? new();
+            return (r["verified"]?.GetValue<bool>() == false && r["code"]?.GetValue<string>() == "CLICK_NOT_VERIFIED"
+                    && clicksAfter == clicksBefore && !methods.Contains("foreground-mouse"),
+                $"verified={r["verified"]}, code={r["code"]}, evidence={r["evidence"]}, methods run=[{string.Join(",", methods)}] (no foreground re-click after a posted click ran)");
         });
 
         Check("v0.6.6 vclick on Chromium: background engine, verified (old build refused it)", () =>

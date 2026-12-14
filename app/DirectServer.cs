@@ -5,6 +5,8 @@ using System.Text.Json.Nodes;
 
 namespace HarkDesktop;
 
+// v0.6.6: direct route is ON by default (auto mode, Tailscale address only,
+// random token, re-bound by a watchdog). The notes below are from v0.6.4/5.
 // Seedha raasta (Tailscale/LAN), VAikalpik: config me DirectPort > 0 aur
 // DirectToken ho tabhi chalta hai, warna kuch nahi (relay hi default hai).
 // Helper HARKDESKTOP_DIRECT=http://<tailscale-ip>:<port> rakhe to command
@@ -22,17 +24,101 @@ public static class DirectServer
     private const int MaxHeaderBytes = 32 * 1024;
     private const int MaxBodyBytes = 64 * 1024 * 1024;
 
+    public const int AutoPort = 8791;
+    private static readonly object Gate = new();
+    private static TcpListener? _listener;
+    private static string _bound = "", _mode = "off", _lastStart = "";
+    private static Config? _cfg;
+
     public static void Start(Config cfg, ICommandExecutor handler)
     {
-        if (cfg.DirectPort <= 0 || string.IsNullOrEmpty(cfg.DirectToken)) return;
+        _cfg = cfg;
+        if (cfg.DirectPort > 0 && !string.IsNullOrEmpty(cfg.DirectToken)) { StartConfigured(cfg, handler); return; }
+        if (!cfg.DirectAuto) return;
+        // v0.6.6: direct route ON by default. Only on the Tailscale address
+        // (never 0.0.0.0), random token, re-bound when Tailscale comes back.
+        if (string.IsNullOrEmpty(cfg.DirectToken))
+        {
+            cfg.DirectToken = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(24)).ToLowerInvariant();
+            cfg.Save();
+        }
+        _mode = "auto";
+        _ = Task.Run(async () =>
+        {
+            while (true)
+            {
+                try { AutoTick(cfg, handler); } catch (Exception e) { Log.Write($"direct auto: {e.Message}"); }
+                await Task.Delay(TimeSpan.FromSeconds(30));
+            }
+        });
+    }
+
+    // One watchdog step: find the Tailscale IP (start Tailscale if it is
+    // off), and keep the listener bound to it.
+    public static void AutoTick(Config cfg, ICommandExecutor handler)
+    {
+        var ip = Tailnet.Ipv4();
+        if (ip == null)
+        {
+            var r = Tailnet.TryStart();
+            if (r != null) { _lastStart = r; Log.Write($"tailscale start: {r}"); ip = Tailnet.WaitIpv4(TimeSpan.FromSeconds(15)); }
+        }
+        lock (Gate)
+        {
+            if (ip == null) { if (_listener != null) { _listener.Stop(); _listener = null; _bound = ""; } return; }
+            if (_listener != null && _bound == ip) return;
+            _listener?.Stop();
+            try
+            {
+                var l = new TcpListener(IPAddress.Parse(ip), AutoPort);
+                l.Start();
+                _listener = l; _bound = ip;
+                Log.Write($"direct route (auto) on {ip}:{AutoPort}");
+                Listen(l, cfg, handler);
+            }
+            catch (Exception e) { _listener = null; _bound = ""; Log.Write($"direct auto bind {ip}: {e.Message}"); }
+        }
+    }
+
+    // What the helper needs to use the direct route (sent only over the
+    // already-authenticated relay/direct channel, via `direct_info`).
+    public static JsonObject Info(bool withToken)
+    {
+        var cfg = _cfg;
+        var port = cfg?.DirectPort > 0 ? cfg.DirectPort : AutoPort;
+        string bound; lock (Gate) bound = _bound;
+        var ip = Tailnet.Ipv4();
+        var host = bound.Length > 0 && !bound.StartsWith("0.0.0.0") ? bound : ip;
+        var res = new JsonObject
+        {
+            ["mode"] = _mode,
+            ["listening"] = bound.Length > 0,
+            ["bound"] = bound,
+            ["port"] = port,
+            ["url"] = host != null && bound.Length > 0 ? $"http://{host}:{port}" : null,
+            ["tailscale"] = Tailnet.State(),
+            ["tailscale_ip"] = ip,
+            ["tailscale_last_start"] = _lastStart,
+        };
+        if (withToken && cfg != null && bound.Length > 0) res["token"] = cfg.DirectToken;
+        return res;
+    }
+
+    private static void StartConfigured(Config cfg, ICommandExecutor handler)
+    {
+        _mode = "config";
         // v0.6.5: bind pata na mile (Tailscale band ho to uska IP PC par
-        // hota hi nahi — physical parakh me yahi hua) to 0.0.0.0 par gir
-        // jao, taaki Tailscale wapas aate hi raasta bina restart chale.
-        // Token jaanch barkaraar hai; galat token par 401, kuch nahi chalta.
+        // hota hi nahi) to 0.0.0.0 par gir jao. v0.6.6: pehle Tailscale
+        // chalu karne ki koshish. Token jaanch barkaraar; galat token = 401.
         TcpListener? listener = null;
         var bound = "";
         if (IPAddress.TryParse(cfg.DirectBind, out var bind))
         {
+            if (cfg.DirectBind.StartsWith("100.") && Tailnet.Ipv4() == null)
+            {
+                _lastStart = Tailnet.TryStart() ?? "";
+                if (_lastStart.Length > 0) { Log.Write($"tailscale start: {_lastStart}"); Tailnet.WaitIpv4(TimeSpan.FromSeconds(15)); }
+            }
             try
             {
                 listener = new TcpListener(bind, cfg.DirectPort);
@@ -60,7 +146,13 @@ public static class DirectServer
                 return;
             }
         }
+        lock (Gate) { _listener = listener; _bound = bound; }
         Log.Write($"direct raasta chalu: {bound}:{cfg.DirectPort} (TcpListener)");
+        Listen(listener, cfg, handler);
+    }
+
+    private static void Listen(TcpListener listener, Config cfg, ICommandExecutor handler)
+    {
         _ = Task.Run(async () =>
         {
             while (true)
@@ -69,7 +161,7 @@ public static class DirectServer
                 try { client = await listener.AcceptTcpClientAsync(); }
                 catch (Exception e)
                 {
-                    Log.Write($"direct raasta band: {e.Message} (relay chal raha hai)");
+                    Log.Write($"direct listener closed: {e.Message} (relay still works)");
                     return;
                 }
                 _ = Task.Run(() => Handle(client, cfg, handler));
@@ -244,5 +336,101 @@ public static class DirectServer
         stream.Write(head, 0, head.Length);
         stream.Write(payload, 0, payload.Length);
         stream.Flush();
+    }
+}
+
+// v0.6.6: Tailscale helper. Finds the 100.64.0.0/10 address and, when it is
+// missing, tries to bring Tailscale up so the owner never has to touch it:
+// start the service (works when allowed), then `tailscale up`. At most one
+// try per 5 minutes; every outcome is logged and shown in `direct_info`.
+public static class Tailnet
+{
+    private static DateTime _lastTry = DateTime.MinValue;
+
+    public static string? Ipv4()
+    {
+        try
+        {
+            string? any = null;
+            foreach (var ni in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (ni.OperationalStatus != System.Net.NetworkInformation.OperationalStatus.Up) continue;
+                foreach (var ua in ni.GetIPProperties().UnicastAddresses)
+                {
+                    var b = ua.Address.GetAddressBytes();
+                    if (ua.Address.AddressFamily != AddressFamily.InterNetwork || b[0] != 100 || (b[1] & 0xC0) != 64) continue;
+                    var ip = ua.Address.ToString();
+                    if ((ni.Name + ni.Description).Contains("Tailscale", StringComparison.OrdinalIgnoreCase)) return ip;
+                    any ??= ip;
+                }
+            }
+            return any;
+        }
+        catch { return null; }
+    }
+
+    public static string? WaitIpv4(TimeSpan max)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (sw.Elapsed < max) { var ip = Ipv4(); if (ip != null) return ip; Thread.Sleep(1000); }
+        return null;
+    }
+
+    public static string? Exe()
+    {
+        var pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        var p = Path.Combine(pf, "Tailscale", "tailscale.exe");
+        if (File.Exists(p)) return p;
+        foreach (var dir in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator))
+        {
+            try { var c = Path.Combine(dir.Trim(), "tailscale.exe"); if (File.Exists(c)) return c; } catch { }
+        }
+        return null;
+    }
+
+    public static string State() => Ipv4() != null ? "up" : Exe() == null ? "not_installed" : "down";
+
+    // null = nothing tried (up already, not installed, or tried < 5 min ago).
+    public static string? TryStart()
+    {
+        if (Ipv4() != null) return null;
+        var exe = Exe();
+        if (exe == null) return null;
+        if (DateTime.UtcNow - _lastTry < TimeSpan.FromMinutes(5)) return null;
+        _lastTry = DateTime.UtcNow;
+        var notes = new List<string>();
+        var svc = Run("sc.exe", "query Tailscale", 5000);
+        if (svc.Output.Contains("STOPPED"))
+        {
+            var st = Run("sc.exe", "start Tailscale", 10000);
+            notes.Add(st.Code == 0 ? "service started" : $"service start failed ({st.Code}, needs admin?)");
+            Thread.Sleep(3000);
+        }
+        var up = Run(exe, "up --timeout=15s", 25000);
+        if (up.Output.Contains("authenticate", StringComparison.OrdinalIgnoreCase) || up.Output.Contains("login.tailscale", StringComparison.OrdinalIgnoreCase))
+            notes.Add("tailscale up needs the owner to log in once");
+        else if (up.Output.Contains("requires mentioning all", StringComparison.OrdinalIgnoreCase))
+            notes.Add("tailscale up refused: this PC uses non-default flags; run `tailscale up <your flags>` once");
+        else notes.Add(up.Code == 0 ? "tailscale up ok" : $"tailscale up exit {up.Code}: {Short(up.Output)}");
+        return string.Join("; ", notes);
+    }
+
+    private static string Short(string s) { s = s.Replace('\r', ' ').Replace('\n', ' ').Trim(); return s.Length > 160 ? s[..160] : s; }
+
+    private static (int Code, string Output) Run(string file, string args, int timeoutMs)
+    {
+        try
+        {
+            using var p = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(file, args)
+            {
+                UseShellExecute = false, CreateNoWindow = true,
+                RedirectStandardOutput = true, RedirectStandardError = true,
+            })!;
+            var o = p.StandardOutput.ReadToEndAsync();
+            var e = p.StandardError.ReadToEndAsync();
+            if (!p.WaitForExit(timeoutMs)) { try { p.Kill(true); } catch { } return (-1, "timeout"); }
+            return (p.ExitCode, (o.Result + " " + e.Result).Trim());
+        }
+        catch (Exception ex) { return (-2, ex.Message); }
     }
 }
